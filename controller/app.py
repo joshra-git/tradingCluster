@@ -73,6 +73,9 @@ def propose():
         return jsonify({"approved": False, "reason": "unknown or inactive agent"}), 404
 
     cfg = tier_config.load()
+    # The daily competition decides this agent's buy size (king vs challenger).
+    # Applied before the regime multiplier below, which scales whatever it is.
+    cfg = {**cfg, "max_position_pct": agent_position_pct(agent_name, cfg)}
 
     # attach a reference price so the risk layer can size the position correctly
     asset_class = db.agent_asset_class(agent)
@@ -82,18 +85,34 @@ def propose():
     except Exception as e:
         return jsonify({"approved": False, "reason": f"could not fetch quote: {e}"}), 502
     body["ref_price"] = ref_price
+    if body["side"] == "buy":
+        held = db.get_position(agent["id"], body["symbol"])
+        body["held_value_in_symbol"] = float(held["qty"]) * ref_price if held else 0.0
 
     todays_pnl = db.todays_trade_pnl(agent["id"])
     account_day_trades = db.account_day_trade_count(days=5)
 
-    # One order in flight per agent. Until a fill is confirmed the ledger balance
-    # is stale, so approving a second buy would spend money the agent no longer
-    # has - this is exactly how one agent ended up holding 3x its allocation.
-    if body["side"] == "buy" and db.agent_pending_buys(agent["id"]) > 0:
-        return jsonify({
-            "approved": False,
-            "reason": "an earlier buy from this agent hasn't been confirmed filled yet",
-        }), 200
+    # Until a fill is confirmed the ledger balance still counts money that is
+    # already committed, so a second buy could spend it twice - this is exactly
+    # how one agent ended up holding 3x its allocation. The original fix was to
+    # allow only ONE order in flight per agent, which was correct but blunt: it
+    # also meant several small buys had to be spread over several cycles (paying
+    # for a model call each time), and one unfillable order stranded the agent
+    # entirely. Tracking the committed dollars instead keeps the same guarantee
+    # - never approve spending money that is already spoken for - while letting
+    # an agent open several positions from a single decision.
+    pending_value = db.agent_pending_buy_value(agent["id"]) if body["side"] == "buy" else 0.0
+    if body["side"] == "buy":
+        spendable = float(agent["current_balance"]) - pending_value
+        if spendable < cfg.get("min_cash_to_act", 25.0):
+            return jsonify({
+                "approved": False,
+                "reason": (f"${pending_value:,.2f} of this agent's cash is already committed to "
+                           f"buys that haven't filled yet"),
+            }), 200
+        # Everything downstream sizes against the balance, so hand it the money
+        # that is genuinely still available rather than the stale headline figure.
+        agent = {**agent, "current_balance": spendable}
 
     # Large caps mostly allow fractional shares, which is what makes a $650
     # stock buyable on a $300 budget. Only ask once per symbol.
@@ -119,6 +138,7 @@ def propose():
                         "reason": "Claude spend has outrun trading profit this week - no new positions"}), 200
 
     claimed = db.symbols_claimed_by_others(agent["id"])
+    agent = {**agent, "position_value": db.agent_position_value(agent["id"])}
     approved, reason, sized_qty = risk.validate_proposal(
         agent, body, cfg, todays_pnl, account_day_trades, claimed_symbols=claimed
     )
@@ -133,6 +153,7 @@ def propose():
         stop_loss_pct=body.get("stop_loss_pct"),
         reasoning=body.get("reasoning"),
         status="accepted" if approved else "rejected",
+        est_cost=(sized_qty * ref_price) if (approved and body["side"] == "buy") else None,
     )
 
     if not approved:
@@ -156,15 +177,19 @@ def propose():
     )
 
     if filled_price:
-        balance_before = float(agent["current_balance"])
-        delta = sized_qty * filled_price * (1 if body["side"] == "sell" else -1)
-        new_balance = balance_before + delta
+        # Re-read the stored balance: for buys, `agent` above holds the
+        # SPENDABLE figure (stored balance minus other unfilled commitments),
+        # and writing a balance derived from that would permanently drop the
+        # still-pending amounts from the ledger.
+        balance_before = float(db.get_agent(agent_name)["current_balance"])
+        cash_delta, pos_qty, pos_price = fill_effect(body["side"], sized_qty, filled_price, asset_class, cfg)
+        new_balance = balance_before + cash_delta
         entry_price = None
         if body["side"] == "sell":
             pos = db.get_position(agent["id"], body["symbol"])
             entry_price = float(pos["avg_entry_price"]) if pos and pos["avg_entry_price"] else None
         db.update_balance(agent_name, new_balance)
-        db.apply_fill_to_position(agent["id"], body["symbol"], body["side"], sized_qty, filled_price,
+        db.apply_fill_to_position(agent["id"], body["symbol"], body["side"], pos_qty, pos_price,
                                    body.get("stop_loss_pct"))
         if body["side"] == "buy":
             telegram_client.notify_buy(agent_name, body["symbol"], sized_qty, filled_price,
@@ -188,13 +213,17 @@ def screen():
     cfg = tier_config.load()
     agent_name = request.args.get("agent_name")
     asset_class = "stocks"
+    style = "momentum"
     if agent_name:
         agent = db.get_agent(agent_name)
         if agent:
             asset_class = db.agent_asset_class(agent)
+            style = db.agent_style(agent)
 
     try:
-        if asset_class == "crypto" and cfg.get("crypto_universe_mode", "major") == "major":
+        if asset_class == "crypto" and style in ("dip", "dip_anytime"):
+            shortlist = major_coins.screen_dips(cfg, require_bounce=(style == "dip"))
+        elif asset_class == "crypto" and cfg.get("crypto_universe_mode", "major") == "major":
             shortlist = major_coins.screen(
                 lookback_days=cfg["trend_window_days"], top_n=cfg["screen_top_n"]
             )
@@ -234,8 +263,6 @@ def screen():
         # deterministic Alpaca lookup, not a Claude call - cheap insurance
         # against paying repeatedly for an answer the risk layer already knows.
         if asset_class == "crypto" and cfg.get("dip_buy_guardrails_enabled", True) and shortlist:
-            max_runup = cfg.get("crypto_max_24h_runup_pct", 10)
-            min_pullback = cfg.get("crypto_min_pullback_from_high_pct", 2)
             blocked = []
             for sym in list(shortlist):
                 try:
@@ -243,13 +270,41 @@ def screen():
                 except Exception as e:
                     log.warning(f"24h stats lookup failed for {sym}, leaving it in the shortlist: {e}")
                     continue
-                if stats and (stats["change_24h_pct"] > max_runup
-                              or stats["pullback_from_high_pct"] < min_pullback):
+                if stats and risk.spiked_without_pullback(stats, cfg):
                     blocked.append(sym)
             if blocked:
                 shortlist = {k: v for k, v in shortlist.items() if k not in blocked}
 
-        db.save_shortlist(shortlist)
+        # The momentum ranking always returns its "top N", even when every coin
+        # is falling - in a downtrend those are just the least-bad losers. The
+        # agent playbook only buys steady climbers, so Claude rejects them every
+        # time: 398 calls in one 22-hour stretch, every one "hold", every reason
+        # "all of these are down over the last five days". Paying for an answer
+        # the rules already guarantee is exactly what the pre-filters above
+        # exist to avoid. Momentum agents only - dip agents are SUPPOSED to be
+        # looking at coins that have fallen.
+        if (asset_class == "crypto" and style == "momentum"
+                and cfg.get("crypto_require_positive_trend", True) and shortlist):
+            falling = [s for s, d in shortlist.items()
+                       if next((v for k, v in d.items() if k.endswith("_change_pct")), 0) <= 0]
+            if falling:
+                shortlist = {k: v for k, v in shortlist.items() if k not in falling}
+
+        # Same principle once more: don't pay Claude to consider a coin whose
+        # orders demonstrably never fill. Nothing in Alpaca's metadata marks
+        # these, so repeated real failures are the only signal available.
+        if shortlist:
+            dead = db.nonexecutable_symbols() & set(shortlist)
+            if dead:
+                log.info(f"dropping {', '.join(sorted(dead))} from the shortlist - "
+                         f"orders for these keep being accepted but never fill")
+                shortlist = {k: v for k, v in shortlist.items() if k not in dead}
+
+        # The dashboard cache holds ONE shortlist. With agents on different
+        # styles, both writing to it would make the dashboard flip between two
+        # unrelated lists every couple of minutes - keep it to the momentum one.
+        if style == "momentum":
+            db.save_shortlist(shortlist)
     except Exception as e:
         log.error(f"screen failed for {asset_class}: {e}")
         return jsonify({"error": str(e)}), 502
@@ -325,7 +380,7 @@ def heartbeat():
     # cycle is pure spend for no information. This is the single biggest lever on
     # running cost: a fully invested agent thinks rarely instead of constantly.
     spare = float(agent["current_balance"])
-    deployable = spare * cfg["max_position_pct"]
+    deployable = spare * agent_position_pct(agent_name, cfg)
     can_act = deployable >= cfg["min_cash_to_act"]
 
     # Regime brake. A missing or stale reading yields 1.0 - the filter can
@@ -350,6 +405,13 @@ def heartbeat():
         can_act = False
 
     think, interval, why = market_hours.should_think(asset_class, session, can_act, cfg)
+    # should_think() falls back to an hourly "holding - periodic check" whenever
+    # it can't buy, which only makes sense if there IS a holding to judge. With
+    # buying blocked (market brake, cost breaker) and nothing held, Claude can't
+    # buy or sell anything - yet both agents were paying for that call every
+    # hour, and Claude dutifully chose a buy each time for the brake to reject.
+    if think and not can_act and not holdings:
+        think = False
     if exposure <= 0 and not think:
         why = f"market regime is {regime_label} - not opening new positions"
     elif cost_breaker and not think:
@@ -366,6 +428,8 @@ def heartbeat():
         "idle_reason": why,
         "deployable": round(deployable, 2),
         "asset_class": asset_class,
+        "style": db.agent_style(agent),
+        "competition": competition_standing(agent_name, cfg),
         "market_session": session,
         "holding_position": holding,
         "next_cycle_seconds": interval,
@@ -431,6 +495,8 @@ def sync_orders():
 
     Runs frequently, is idempotent, and only ever acts on a trade once because it
     moves the row out of 'accepted' as soon as it resolves."""
+    cfg = tier_config.load()
+    stale_after = cfg["order_stale_timeout_seconds"]
     for t in db.pending_orders():
         try:
             o = alpaca_client.get_order(t["alpaca_order_id"])
@@ -445,7 +511,26 @@ def sync_orders():
             continue
 
         if status != "filled" or not o["filled_price"]:
-            continue  # still working; check again next pass
+            # Still working - but not forever. A crypto market order fills in
+            # seconds or not at all, and while it sits unresolved it holds the
+            # agent's one-order-in-flight slot, blocking every later buy and
+            # leaving that agent's cash stranded. RENDER/USD sat in `new` for
+            # ~50 minutes doing exactly that: quoted by Alpaca, listed as
+            # tradable, with real historical bars - and still never executable.
+            age = (datetime.now(timezone.utc) - t["created_at"]).total_seconds()
+            if age > stale_after:
+                try:
+                    alpaca_client.cancel_order(t["alpaca_order_id"])
+                except Exception as e:
+                    # Most likely it just filled underneath us - leave the row
+                    # alone so the next pass records the fill properly.
+                    log.warning(f"order sync: could not cancel stale {t['symbol']}: {e}")
+                    continue
+                db.update_trade_status(t["client_order_id"], "failed",
+                                        reject_reason=f"never filled after {int(age)}s - canceled")
+                log.warning(f"order sync: {t['symbol']} for {t['agent_name']} never filled after "
+                            f"{int(age / 60)}m - canceled so the agent isn't stuck")
+            continue
 
         qty = o["filled_qty"] or float(t["qty"])
         price = o["filled_price"]
@@ -459,15 +544,15 @@ def sync_orders():
             filled_at=datetime.now(timezone.utc),
         )
         balance_before = float(agent["current_balance"])
-        delta = qty * price * (1 if t["side"] == "sell" else -1)
-        new_balance = balance_before + delta
+        cash_delta, pos_qty, pos_price = fill_effect(t["side"], qty, price, db.agent_asset_class(agent), cfg)
+        new_balance = balance_before + cash_delta
         entry_price = None
         if t["side"] == "sell":
             pos = db.get_position(agent["id"], t["symbol"])
             entry_price = float(pos["avg_entry_price"]) if pos and pos["avg_entry_price"] else None
         db.update_balance(t["agent_name"], new_balance)
         db.apply_fill_to_position(
-            agent["id"], t["symbol"], t["side"], qty, price,
+            agent["id"], t["symbol"], t["side"], pos_qty, pos_price,
             float(t["stop_loss_pct"]) if t["stop_loss_pct"] else None,
         )
         log.info(f"order sync: {t['agent_name']} {t['side']} {qty} {t['symbol']} "
@@ -499,10 +584,14 @@ def _reconcile_position_qty(pos, agent_row, pos_asset_class, broker_qtys):
     the caller should skip straight to the next position."""
     symbol = pos["symbol"]
     ledger_qty = float(pos["qty"])
+    if broker_qtys is None:
+        return ledger_qty  # broker unreadable this pass - never guess
     # Missing entirely from broker_qtys means the broker holds NONE of it -
     # a dict lookup default of 0, not "no data, skip" (which .get(symbol)
     # alone would wrongly imply, since a fully-closed position is exactly why
-    # the symbol wouldn't be a key at all).
+    # the symbol wouldn't be a key at all). Safe ONLY because broker_qtys is
+    # None rather than {} when the read itself failed, and because the caller
+    # refuses to act on an implausible number of simultaneous disappearances.
     actual_qty = broker_qtys.get(symbol, 0.0)
     if actual_qty >= ledger_qty - 0.0001:
         return ledger_qty  # broker has as much or more - nothing to true up
@@ -546,29 +635,32 @@ def _reconcile_position_qty(pos, agent_row, pos_asset_class, broker_qtys):
     return actual_qty
 
 
-def compute_stop(entry, price, qty, hwm, stop_loss_pct_override, pos_asset_class, cfg):
-    """The actual stop-price math, shared between enforce_exits() (which acts
-    on it) and the /status snapshot (which only displays it) - so what a
-    Telegram reply shows can never drift from what will really trigger a
-    sell, the same reasoning as _auto_exit_cause() not re-deriving its text.
-    Returns (stop_price, stop_pct, profit_locked)."""
-    if pos_asset_class == "crypto":
-        default_stop = cfg["crypto_stop_loss_pct"]
-    else:
-        default_stop = cfg["default_stop_loss_pct"]
-    stop_pct = float(stop_loss_pct_override or default_stop)
+def fill_effect(side, qty, price, asset_class, cfg):
+    """What a fill actually does to the ledger: (cash_delta, position_qty,
+    position_price).
 
-    if not cfg["trailing_stop_enabled"]:
-        return entry * (1 - stop_pct / 100), stop_pct, False
+    Alpaca charges its crypto taker fee on the PAPER account too, not just live
+    - it just never shows up in `accrued_fees`, which is why this was missed for
+    weeks. On a buy it delivers fewer coins (you pay for 66.807 FIL, you hold
+    66.640); on a sell it takes the fee out of the USD proceeds. Booking the
+    gross figures over-credited cash on every sale and made every buy look
+    0.25% bigger than it was until the qty reconcile trued it down.
 
-    hwm = max(hwm, entry, price)
-    profit_locked = False
-    if pos_asset_class == "crypto":
-        peak_profit_usd = (hwm - entry) * qty
-        if peak_profit_usd >= cfg["crypto_profit_lock_trigger_usd"]:
-            stop_pct = cfg["crypto_profit_lock_stop_pct"]
-            profit_locked = True
-    return hwm * (1 - stop_pct / 100), stop_pct, profit_locked
+    Buys are recorded at the coins actually received, with the entry price
+    raised so qty * entry equals the cash really spent. Sells are recorded at
+    the price net of the fee. That way the realised P&L, the $10 take-profit
+    and the cash balance all already include both fees."""
+    fee = cfg.get("crypto_fee_pct", 0.25) / 100 if asset_class == "crypto" else 0.0
+    if side == "buy":
+        return -qty * price, qty * (1 - fee), price / (1 - fee)
+    return qty * price * (1 - fee), qty, price * (1 - fee)
+
+
+# Exit maths lives in risk.py (pure, no Flask/DB) so the backtester replays the
+# exact same rules production acts on. Re-exported here because enforce_exits()
+# and the /status snapshot call them by these names.
+compute_stop = risk.compute_stop
+take_profit_price = risk.take_profit_price
 
 
 def enforce_exits():
@@ -582,6 +674,29 @@ def enforce_exits():
 
     broker_prices = alpaca_client.broker_position_prices()
     broker_qtys = alpaca_client.broker_position_qtys()
+
+    # This used to refuse the whole reconcile step whenever more than one
+    # position looked gone, on the theory that several vanishing at once meant
+    # a bad broker read. That was over-correction, and it did real harm: over a
+    # few days the owner closed positions in small batches, and the guard read
+    # eight genuine external sales as one implausible event and refused to
+    # reconcile ANY of them - every 60s pass, for days, while the ledger drifted
+    # $964 away from reality and the agents sized their trades off cash that was
+    # not there. A guard that can never be satisfied is not a safe guard.
+    #
+    # The real protection is upstream: broker_position_qtys() returns None (not
+    # {}) when the read fails, so a failed read can no longer masquerade as a
+    # flat account - which was the actual mechanism of the original disaster. A
+    # read that SUCCEEDS is trustworthy, whatever it says, so a symbol missing
+    # from it really is gone. Log loudly on a multi-close so it stays visible.
+    if broker_qtys is not None:
+        vanished = [p["symbol"] for p in db.list_open_positions()
+                    if broker_qtys.get(p["symbol"], 0.0) <= 0.0001]
+        if len(vanished) > 1:
+            log.warning(f"position reconcile: {len(vanished)} positions are gone at the broker "
+                        f"({', '.join(vanished)}) - reconciling all of them. If you did not "
+                        f"close these yourself, something else is selling.")
+
     for pos in db.list_open_positions():
         symbol = pos["symbol"]
         entry = float(pos["avg_entry_price"] or 0)
@@ -627,12 +742,23 @@ def enforce_exits():
             stop_price, stop_pct, profit_locked = compute_stop(
                 entry, price, qty, hwm, pos["stop_loss_pct"], pos_asset_class, cfg
             )
-            if price <= stop_price:
+            tp_price = take_profit_price(entry, qty, pos_asset_class, cfg)
+            if tp_price is not None and price >= tp_price:
+                # Take the win before checking the downside - if both would
+                # fire on the same pass, banking the gain is the better outcome.
+                reason = (f"take profit: up ${(price - entry) * qty:,.2f} "
+                          f"(target was ${cfg['crypto_take_profit_usd']:,.2f})")
+            elif price <= stop_price:
                 drop_from_peak = (price - hwm) / hwm * 100
                 gain = (hwm - entry) / entry * 100
-                label = "profit lock" if profit_locked else "trailing stop"
-                reason = (f"{label}: fell {abs(drop_from_peak):.2f}% from its peak of "
-                          f"${hwm:,.4f} (which was {gain:+.1f}% above entry)")
+                if profit_locked:
+                    kept = (price - entry) * qty
+                    peak_profit = (hwm - entry) * qty
+                    reason = (f"profit lock: giving back too much of a ${peak_profit:,.2f} gain "
+                              f"- banking ${kept:,.2f} rather than risking the rest")
+                else:
+                    reason = (f"trailing stop: fell {abs(drop_from_peak):.2f}% from its peak of "
+                              f"${hwm:,.4f} (which was {gain:+.1f}% above entry)")
         else:
             if change_pct <= -stop_pct:
                 reason = f"stop-loss hit: {change_pct:.2f}% vs -{stop_pct:.2f}% limit"
@@ -668,9 +794,10 @@ def enforce_exits():
             filled_at=datetime.now(timezone.utc) if filled_price else None,
         )
         if filled_price:
-            new_balance = float(agent["current_balance"]) + sell_qty * filled_price
+            cash_delta, pos_qty, pos_price = fill_effect("sell", sell_qty, filled_price, pos_asset_class, cfg)
+            new_balance = float(agent["current_balance"]) + cash_delta
             db.update_balance(pos["agent_name"], new_balance)
-            db.apply_fill_to_position(agent["id"], symbol, "sell", sell_qty, filled_price)
+            db.apply_fill_to_position(agent["id"], symbol, "sell", pos_qty, pos_price)
             telegram_client.notify_sell(pos["agent_name"], symbol, sell_qty, filled_price, entry,
                                          new_balance, is_auto_exit=True,
                                          opened_at=pos["opened_at"], cause_reason=reason)
@@ -870,6 +997,11 @@ def bootstrap():
         # gets it; both enabled = agents alternate, giving the 50/50 split.
         asset_class = classes[(i - 1) % len(classes)]
         strategy = {"asset_class": asset_class}
+        # Give each starting agent its configured style, so a fresh account
+        # starts with the same matchup instead of everyone defaulting to momentum.
+        styles = cfg.get("initial_agent_styles") or []
+        if i <= len(styles) and styles[i - 1]:
+            strategy["style"] = styles[i - 1]
         try:
             db.create_agent(name, min_capital=floor, max_capital=cfg["max_capital"],
                              strategy=strategy, initial_balance=per_pod)
@@ -957,7 +1089,9 @@ def _status_snapshot():
 
     asset_classes = {db.agent_asset_class(a) for a in agents}
     regime_lines = []
-    for ac in sorted(asset_classes):
+    # Only mention the market brake when it's actually switched on - its
+    # "not buying anything new" note is false while it's off.
+    for ac in (sorted(asset_classes) if tier_config.load().get("regime_filter_enabled", True) else []):
         row = db.latest_regime(ac)
         if row:
             regime_lines.append(telegram_client.regime_line(ac.capitalize(), row["score"], row["regime"]))
@@ -974,6 +1108,8 @@ def _status_snapshot():
             agent_positions.append({"symbol": p["symbol"], "pnl_pct": pnl_pct})
         agents_data.append({
             "name": a["name"],
+            "style": db.agent_style(a),
+            "king": a["name"] == db.current_king(),
             "balance": float(a["current_balance"]),
             "positions": agent_positions,
         })
@@ -981,9 +1117,89 @@ def _status_snapshot():
     return total_now, total_24h_ago, buys, sells, realised_pnl_24h, regime_lines, agents_data
 
 
+# --- daily competition --------------------------------------------------------
+# The owner's design (Dec 2026): agents compete to grow their own money the most
+# each day. The day's winner is king for the next day and gets bigger buys plus
+# a crown on Telegram and in its instructions. Scoring is plain arithmetic on
+# the ledger - no model calls. See competition_* in tier_config.
+
+def agent_total_value(agent):
+    return float(agent["current_balance"]) + db.agent_position_value(agent["id"])
+
+
+def agent_position_pct(agent_name, cfg):
+    """The share of its capital this agent may put into a single buy today."""
+    if not cfg.get("competition_enabled", False):
+        return cfg["max_position_pct"]
+    king = db.current_king()
+    if king is None:
+        return cfg["max_position_pct"]
+    if agent_name != king:
+        return cfg["competition_challenger_position_pct"]
+    # Each further day in a row the king wins adds a little more room.
+    streak = db.competition_record(king)[1]
+    pct = cfg["competition_king_position_pct"] + cfg.get("competition_king_streak_bonus_pct", 0) * max(streak - 1, 0)
+    return min(pct, cfg.get("max_single_coin_pct", 1.0))
+
+
+def competition_standing(agent_name, cfg):
+    """What an agent is told about the competition on each heartbeat."""
+    if not cfg.get("competition_enabled", False):
+        return None
+    baselines = db.competition_baselines()
+    today = {}
+    for a in db.list_active_agents():
+        base = baselines.get(a["name"])
+        if base and base[0] > 0:
+            today[a["name"]] = round((agent_total_value(a) - base[0]) / base[0] * 100, 2)
+    king = db.current_king()
+    return {
+        "king": king,
+        "you_are_king": king == agent_name,
+        "king_streak": db.competition_record(king)[1] if king else 0,
+        "today_pct": today,
+        "goal_pct": cfg["competition_goal_pct"],
+        "your_buy_pct": agent_position_pct(agent_name, cfg),
+    }
+
+
+def score_competition():
+    """Ends the current competition day: scores every agent against its value
+    at the start of the day, crowns the winner, announces it, and starts the
+    next day from everyone's current value. If a night was missed (host off),
+    the day simply ran long - the stored start value keeps the maths honest."""
+    cfg = tier_config.load()
+    if not cfg.get("competition_enabled", False):
+        return
+    baselines = db.competition_baselines()
+    agents = db.list_active_agents()
+    rows, hours = [], None
+    for a in agents:
+        end = agent_total_value(a)
+        base = baselines.get(a["name"])
+        if base and base[0] > 0:
+            rows.append([a["name"], base[0], end, (end - base[0]) / base[0] * 100, False])
+            hours = (datetime.now(timezone.utc) - base[1]).total_seconds() / 3600
+    if rows:
+        max(rows, key=lambda r: r[3])[4] = True
+        db.record_competition_day(datetime.now(timezone.utc), [tuple(r) for r in rows])
+        styles = {a["name"]: db.agent_style(a) for a in agents}
+        records = {r[0]: db.competition_record(r[0]) for r in rows}
+        winner = max(rows, key=lambda r: r[3])[0]
+        telegram_client.notify_competition(
+            sorted(rows, key=lambda r: -r[3]), styles, records, cfg, hours or 24,
+            king_buy_pct=agent_position_pct(winner, cfg))
+    for a in agents:
+        db.set_competition_baseline(a["name"], agent_total_value(a))
+
+
 def daily_summary():
     """Fires once a day via a cron job, timed to the owner's own active-hours
     config rather than a fixed clock time."""
+    try:
+        score_competition()
+    except Exception as e:
+        log.error(f"competition scoring failed: {e}")
     try:
         telegram_client.notify_daily_summary(*_status_snapshot())
     except Exception as e:
@@ -1007,7 +1223,9 @@ def _live_status_snapshot():
 
     asset_classes = {db.agent_asset_class(a) for a in agents}
     regime_lines = []
-    for ac in sorted(asset_classes):
+    # Only mention the market brake when it's actually switched on - its
+    # "not buying anything new" note is false while it's off.
+    for ac in (sorted(asset_classes) if tier_config.load().get("regime_filter_enabled", True) else []):
         row = db.latest_regime(ac)
         if row:
             regime_lines.append(telegram_client.regime_line(ac.capitalize(), row["score"], row["regime"]))
@@ -1030,14 +1248,19 @@ def _live_status_snapshot():
                 entry, last, qty, hwm, p["stop_loss_pct"], pos_asset_class, cfg
             )
             room_to_stop_pct = ((last - stop_price) / last * 100) if last else 0.0
+            tp_price = take_profit_price(entry, qty, pos_asset_class, cfg)
             agent_positions.append({
                 "symbol": p["symbol"], "pnl_pct": pnl_pct, "pnl_dollar": pnl_dollar,
                 "stop_price": stop_price, "stop_pct": stop_pct,
                 "room_to_stop_pct": room_to_stop_pct, "profit_locked": profit_locked,
+                "target_dollar": cfg.get("crypto_take_profit_usd", 0) if tp_price else 0,
+                "to_target_dollar": (cfg.get("crypto_take_profit_usd", 0) - pnl_dollar) if tp_price else 0,
             })
             invested += qty * last
         agents_data.append({
             "name": a["name"],
+            "style": db.agent_style(a),
+            "king": a["name"] == db.current_king(),
             "cash": float(a["current_balance"]),
             "invested": invested,
             "positions": agent_positions,
@@ -1076,6 +1299,9 @@ if __name__ == "__main__":
     db.ensure_decisions_table()
     db.ensure_shortlist_cache_table()
     db.ensure_telegram_state_table()
+    db.ensure_trades_columns()
+    db.ensure_numeric_precision()
+    db.ensure_competition_tables()
     saved_offset = db.get_telegram_offset()
     if saved_offset is not None:
         # Resume from where the last pod left off - a redeploy shouldn't
@@ -1083,6 +1309,12 @@ if __name__ == "__main__":
         # around the restart. See telegram_client.set_last_update_id().
         telegram_client.set_last_update_id(saved_offset)
     bootstrap()
+    # Start the first competition day now for any agent without a baseline,
+    # rather than waiting until the first nightly scoring to begin counting.
+    _bases = db.competition_baselines()
+    for _a in db.list_active_agents():
+        if _a["name"] not in _bases:
+            db.set_competition_baseline(_a["name"], agent_total_value(_a))
     # Without this, APScheduler's own internal clock defaults to UTC - the log
     # LINE prefix would say AEST (via _BrisbaneFormatter above) while anything
     # APScheduler prints itself, like "next run at: ... UTC" inside a job

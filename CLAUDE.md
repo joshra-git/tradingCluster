@@ -84,8 +84,91 @@ were compromised, it could not touch money or data directly.
    candidate that's guaranteed to be rejected downstream used to keep
    reaching Claude and burning a paid call for a rejection that was already
    knowable for free; see "Cost control" below.
+   **Dip-style agents get a different shortlist entirely** (see "Agent styles"
+   below): `major_coins.screen_dips()` instead of the momentum ranking, and the
+   falling-coin filter is skipped for them.
 4. **Judgement** — the agent sends the shortlist plus its own holdings to
    Claude, which returns buy/sell/hold with reasoning and a mandatory stop-loss.
+
+### Agent styles (added Oct 2026)
+
+Each agent has a `style` in its `strategy` JSONB (`db.agent_style()`,
+default `momentum`). Two exist:
+- **momentum** — buy established coins climbing steadily over
+  `trend_window_days`. The original approach. Sits in cash through
+  downtrends by design.
+- **dip** — buy established coins at least `dip_min_drop_pct` (code default 5%;
+  **live ConfigMap sets 3%**, the owner's call - backtested as good or
+  steadier: +2.7% avg, 4 of 6 windows, worst −12.3%) below their
+  7-day high that have bounced `dip_bounce_min_pct`–`dip_bounce_max_pct`
+  (1–4%) off their 48-hour low. Selection rule is the pure
+  `major_coins.rank_by_dip()`, shared with the backtester; live feeds it
+  hourly bars (a true 48h), the backtester approximates with daily bars.
+
+- **dip_anytime** — the owner's rule: at least `dip_min_drop_pct` below the
+  7-day high and below the 48-hour high, **no wait for a bounce**
+  (`rank_by_dip(..., require_bounce=False)`). Backtested (3%, 40% buys):
+  +4.0% avg per 60 days but only 3 of 6 windows positive, vs `dip` +3.2% and
+  4 of 6 - more upside in sharp rebounds, worse when a fall keeps going.
+
+The style decides the shortlist (`/screen`), and the agent's system prompt:
+`agent.build_playbook(style)` swaps in a style-specific role / good-setup /
+red-flags section and stop-loss guidance; everything else (sizing, plain
+English, output format) is shared. The momentum playbook is byte-identical to
+the pre-styles one. Every safety rail (risk layer, exits, regime brake,
+take-profit, give-back guard) is identical for both. Heartbeat reports
+`style`; Telegram labels agents "(buys climbers)" / "(buys dips)". Only
+momentum agents write the dashboard's `shortlist_cache` (one cache table, so
+two styles would make it flip). Pool-spawned agents get no style → momentum.
+
+Current assignment (late Oct 2026): **agent-001 dip_anytime, agent-002 dip**.
+agent-001 started as momentum; moved because momentum backtested worst
+(−7.4%) and its share of the money sat idle through the downtrend. Originally
+a live paper A/B of momentum vs dip,
+because the backtester can test a selection rule but not Claude's judgement on
+top of it. Backtest said dip ≈ +2.4% / momentum ≈ −7.4% per 60 days with
+costs - and paper DOES charge Alpaca's fee, so compare paper results against
+those with-cost numbers, not the cost-free ones.
+### Daily competition (added Dec 2026, owner's design)
+
+Agents compete to grow their **own** money the most each day. All scoring is
+Python on the ledger - no model calls.
+- **Scoring:** `score_competition()` runs inside the nightly `daily_summary()`
+  cron (`crypto_active_end_hour`, 10pm Brisbane). Each agent's total value
+  (cash + holdings at `last_price`) vs its `competition_baseline` → % for the
+  round, stored in `competition_days`; best % is crowned (`won`), then every
+  baseline resets to the current value. A missed night (host off) just makes
+  that round longer - the Telegram message says so. Baselines for new agents
+  are seeded at Controller startup. Pool topups/spawns moving capital
+  mid-round would distort the % - rare, not corrected for.
+- **King's prize:** buying room plus bragging rights, no money moves between
+  agents. `agent_position_pct()` gives the king
+  `competition_king_position_pct` (0.40) and everyone else
+  `competition_challenger_position_pct` (0.25) as `max_position_pct` (before
+  the regime multiplier); before the first crown everyone gets the normal
+  `max_position_pct`. **Streak bonus:** each further consecutive win adds
+  `competition_king_streak_bonus_pct` (0.02) to the king's cap - 40%, 42%,
+  44%... capped at `max_single_coin_pct` (50%, reached after 6 in a row), since
+  a bigger single buy would break the per-coin limit anyway. Losing a round
+  drops it straight to the challenger rate. Crown (👑) shown in Telegram labels; nightly scoreboard
+  via `telegram_client.notify_competition()`.
+- **The agents know the score:** heartbeat returns `competition` (king, each
+  agent's % today, goal); `agent._competition_text()` adds it to every Claude
+  prompt, including the owner's +`competition_goal_pct` (2%) a day goal with
+  "every safety rule still applies... a steady gain beats a gamble". 2%/day is
+  not a realistic rate (≈1,400x a year compounded; nothing backtested comes
+  near) - it is the owner's stretch goal, kept in the prompt at his request.
+- **Selling to move on:** prompt now says banking a gain and moving the money
+  to a better pick is a smart move ("$5 banked counts as much as $50"), with
+  the ~0.5% fee per swap as the brake on churn. `cycle_holding_seconds` cut
+  3600 → 900, and `agent._fingerprint()` now includes held coins (2% price
+  buckets), so an agent re-asks Claude when something it owns moves, not
+  only when the shortlist changes.
+- **Per-coin cap:** `max_single_coin_pct` (0.50) in `risk.validate_proposal()`
+  - total held in one coin may not exceed half the agent's capital; buys are
+  trimmed to fit or refused. Added because `max_position_pct` caps each order,
+  not the total, and agent-001 had built 85% of its money into BCH.
+
 5. **Risk layer** (`controller/risk.py`) — deterministic vetoes. Claude
    proposes; this decides. **Never put an LLM call in this file.**
 6. **Execution** — Controller submits to Alpaca. Only the Controller ever does.
@@ -95,9 +178,9 @@ were compromised, it could not touch money or data directly.
 | Check | Rule |
 | --- | --- |
 | Stop-loss | Mandatory on every buy, no exceptions |
-| Diversification | If another agent holds this symbol, blocked. One agent per name. Currently **on** (`enforce_diversification` defaults to `true` — not set in the live ConfigMap at all, so it falls through to that default). |
-| Dip-buy guardrail (crypto) | Won't buy something already up more than `crypto_max_24h_runup_pct` (10%) in 24h without at least `crypto_min_pullback_from_high_pct` pullback from that high. Enforced here as the real backstop; also pre-filtered out of the shortlist in `/screen` so it doesn't cost a call to find out. |
-| Position size | Max `max_position_pct` of that agent's balance, scaled down further by the market regime multiplier |
+| Diversification | If another agent holds this symbol, blocked. One agent per name. **Off since late Oct 2026** (`enforce_diversification: false` in the ConfigMap, owner's call) so differently-styled agents each pick freely — both agents can now hold the same coin, which doubles exposure to it. |
+| Dip-buy guardrail (crypto) | Won't buy something already up more than `crypto_max_24h_runup_pct` (10%) in 24h without at least `crypto_min_pullback_from_high_pct` pullback from that high. **Both conditions together** (`risk.spiked_without_pullback()`, shared with the `/screen` pre-filter) — the two used to be checked independently, which blocked every coin within 1% of its daily high, i.e. every steady climber. Enforced here as the real backstop; also pre-filtered out of the shortlist in `/screen` so it doesn't cost a call to find out. |
+| Position size | Each buy at most `max_position_pct` (**0.40** since late Oct 2026, was 0.25) of the agent's total capital, capped at its cash, scaled by the market regime multiplier (neutral halves it). It caps each *order*, not the total per coin: agents can add to a position, and the prompt now says adding to a pick that's working is fine. |
 | Whole shares | Stocks round **down** to whole shares; crypto allows fractions |
 | Daily loss | Agent halts for the day past `max_daily_loss_pct` |
 | PDT | Account-wide day-trade limit. **Skipped for crypto** (no PDT rule) |
@@ -152,7 +235,7 @@ the wide 12% band (don't sell into ordinary noise before there's a real gain
 to protect), while a position that's earned real money gets that money
 protected hard rather than given back to the same band that tolerated it on
 the way up. Exit reason string is prefixed `"profit lock:"` instead of
-`"trailing stop:"` so Telegram's `_auto_exit_cause()` can give it its own
+`"trailing stop:"` so Telegram's `_SHORT_CAUSE` prefix table can give it its own
 plain-English explanation.
 
 Chosen over two alternatives: a flat tighter trail (e.g. 12% → 5% everywhere)
@@ -350,6 +433,12 @@ the owner doesn't have to keep checking the Alpaca dashboard. Needs
 either is missing, every function in the module is a silent no-op — a bad
 token must never be able to break a trade or crash the Controller.
 
+- **Kept short (owner's request, Dec 2026):** every message is the key facts
+  only - a buy is "agent-001 bought BCH: $96.70 / auto-sells if it drops to
+  $X"; a sell is "+$/−$ (%)" plus "got $ · held N hours · cause". Claude's
+  reasoning is no longer appended (it's in the agent logs and `decisions`).
+  The market-brake "mood" line is omitted while `regime_filter_enabled` is
+  off, since its "not buying anything new" note would be false.
 - **Fill notifications** — wired into all three places money actually moves
   (`/propose`, `sync_orders()`, `enforce_exits()`), including the automatic
   position-reconciliation close described above. Buys show cost, % of
@@ -419,6 +508,101 @@ Add new columns that way, not with a migration tool.
 
 These cost hours. Do not rediscover them.
 
+**Alpaca's daily bars contain fake highs, and they made every early backtest
+look profitable.** YFI's daily highs ran 27-49% above its close day after day
+(normal closes and lows) - bad prints on a thin coin, not trading. Any exit
+that sells "at the high" (take-profit, the give-back guard) booked profit at
+prices that never traded: ~$250 of one 60-day window's $247 profit was YFI
+fiction. `backtester/data.fetch_daily_clean()` now rebuilds daily bars from
+HOURLY bars (high = highest hourly close, low = lowest hourly low) and
+`sweep.py` / `run.py` use it. **Every backtest number recorded before Nov 2026
+was inflated by this.** On clean data (Nov 2026, six 60-day windows, fees,
+40% sizing, 3% dip): the live setup ($10 take-profit) averaged −8.2%
+(dip_anytime, 0/6 windows positive) and −3.6% (dip, 1/6); smaller take-profits
+were worse still ($3: −13.6% / −9.4%, 0/6); "no target, keep 70% once up $3"
+averaged positive only because one rebound window (+52% / +75%) carried it -
+2/6 windows positive. Bitcoin itself: −4.3%. No tested rule has a reliable edge.
+
+**The stop-losses only exist while the computer is on.** Every exit lives in
+the Controller's 60-second loop - nothing is held at the broker. The host was
+off for 28 days (26 Oct - 23 Nov 2026) while the market fell ~23%; positions
+with 5.5-11% stops were held unprotected and sold on restart at 27-50% below
+their peaks: −$274 actual vs roughly −$60 to −$100 had the stops run. Before
+real money: either broker-held stop orders (Alpaca supports stop-limit for
+crypto) or an always-on host.
+
+**The paper account charges Alpaca's 0.25% crypto fee - it just never says
+so.** `accrued_fees` stays 0 on paper, which for weeks was read as "paper is
+free". It isn't: on a buy Alpaca delivers 0.25% fewer coins (pay for 66.807
+FIL, hold 66.640); on a sell it takes 0.25% of the USD proceeds. The fees show
+up only as `CFEE` account activities ("Coin Pair Transaction Fee"). Every
+"ledger qty > broker qty, truing down" log line was this fee. The ledger used
+to book gross figures, over-crediting cash on every sale; `app.fill_effect()`
+now books buys at coins received (entry price = cash spent / coins held) and
+sells net of the fee, so cash, holdings and realised P&L all include it. Paper
+results are therefore already realistic about fees and spread.
+
+**Prices were stored to 4 decimal places.** `positions` / `trades` used
+`NUMERIC(14,4)`; SHIB at $0.0000105 would have stored an entry price of 0,
+and `enforce_exits()` skips positions with a zero entry - no stop, no
+take-profit. Widened to `NUMERIC(28,12)` by `db.ensure_numeric_precision()`
+at startup, before any sub-cent coin was ever bought.
+
+**"The agents aren't buying" has had three different causes, none of them the
+agents.** In order: a stuck order holding the one-order-in-flight slot; a
+ledger that thought $964 was still invested when it was really idle cash; and
+a falling market where every one of 25 coins was down over 5 days, so the
+momentum playbook correctly held — 398 times in 22 hours, every call paid for.
+Check in this order before touching prompts or the shortlist: pending orders
+(`db.agent_pending_buy_value`), ledger vs broker positions, then the actual
+`decisions` reasoning and the shortlist's `_change_pct` values. The momentum
+ranking always returns a "top N" even when all N are falling; the
+`crypto_require_positive_trend` pre-filter now drops those so the agent
+doesn't pay to be told no. A momentum strategy sitting in cash through a
+downtrend is the strategy working, not failing.
+
+**A helper that returned `{}` on failure invented ~$900 of cash that did not
+exist.** `broker_position_qtys()` caught any API error and returned an empty
+dict. `_reconcile_position_qty()` correctly treats a symbol's *absence* from
+that dict as "the broker holds none of it — closed externally, credit the
+agent and clear the row", because a fully-closed position is exactly why a
+symbol wouldn't be a key. Those two reasonable behaviours combine into a
+catastrophe: one failed broker read makes **every** open position look
+simultaneously closed, crediting each agent the full market value of
+positions the broker is still holding, and deleting the ledger's record of
+them. It fired twice in one day (3 positions written off in one minute, then
+5 in the next occurrence) and stayed invisible because the credit is
+value-neutral *at that instant* — total drift barely moved, so nothing looked
+wrong. It only surfaced when the owner noticed his buying power ($453) was
+far below what the ledger claimed the agents held ($700).
+Two guards now, because either alone is insufficient: `broker_position_qtys()`
+returns **None**, never `{}`, when the read fails, and `enforce_exits()`
+refuses the entire reconcile step if more than one position appears to vanish
+in a single pass — one disappearing is a real event (a manual sale), several
+at once never is. General principle for this codebase: a failure mode that is
+indistinguishable from a legitimate state is worse than an exception. Fail
+open only where open is genuinely safe (the regime filter's 1.0 multiplier);
+never where "no data" and "nothing there" mean opposite things about money.
+
+**"Quoted by Alpaca" is not "executable on Alpaca", and one unfillable order
+strands an entire agent's cash indefinitely.** RENDER/USD passed every check
+the code could make before being added to `major_coins.py`: present in
+`list_crypto_symbols()`, 216 days of historical daily bars, a live quoted
+bid/ask spread of 0.446%. It still never executed — a market order sat in
+`new` for ~50 minutes with zero fill while every other symbol in the universe
+filled 100% of the time. Because `/propose` allows only one order in flight
+per agent (correctly — that guard is what stopped an agent buying 3x its
+allocation), that one stuck order silently blocked *every* subsequent buy from
+agent-002, stranding ~$500 of its cash while Claude re-decided to buy the same
+coin seven times in 45 minutes and got jammed each time. It presented as
+"the agents aren't deploying their capital", not as an order bug.
+`sync_orders()` now cancels any order still unresolved after
+`order_stale_timeout_seconds` (300) and marks it failed, because a crypto
+market order fills in seconds or not at all. Two lessons: tradability can only
+truly be confirmed by an order that actually fills, so the timeout — not a
+curated list — is the real defence; and when capital looks idle, check
+`db.agent_pending_buys()` before assuming it's an allocation or sizing bug.
+
 **Every code redeploy looked exactly like the bot's first-ever start to the
 Telegram poller, silently eating a `/status` sent around it.**
 `telegram_client._last_update_id` lived only in memory, reset to `None` on
@@ -446,7 +630,16 @@ port-forward connects then errors with "connection refused" *inside* the pod.
 
 **Alpaca paper account reset invalidates the API keys.** There is no API to
 reset a paper account — dashboard only. After a reset, patch the secret with
-new keys or everything 401s. `reset-cluster.sh` handles the aftermath.
+new keys or everything 401s. `reset-cluster.sh` handles the aftermath
+(rewritten Dec 2026): prompts for the keys with hidden input, verifies them
+against Alpaca and checks the new cash covers `min_capital × initial_pod_count`
+before touching anything, stops controller + agents, patches the secret,
+truncates the account-specific tables via `psql` in `postgres-0` (keeps Claude
+spend history, regime/FX history and the Telegram offset), then starts the
+controller so `bootstrap()` re-creates agents with `initial_agent_styles`. It
+deliberately never touches the ConfigMap - the old version overwrote it with a
+stale copy. `reset-to-500.sh` is an older one-off with that same flaw; don't
+use it.
 
 **Alpaca screener is stocks-only.** No crypto movers/most-actives endpoint.
 Hence the different crypto path.
@@ -566,12 +759,19 @@ sizing bug.
   fixed +target/-stop band. `crypto_take_profit_pct` (20%) still exists in
   config but is currently dead code (only read when `trailing_stop_enabled`
   is off, which it isn't).
-- `enforce_diversification` defaults to **true** (it isn't actually set in
-  the live ConfigMap, so it falls through to that default) — agents may
-  *not* currently hold the same coin. Earlier notes here said `false`; check
-  the live ConfigMap before trusting either claim, this has flipped before.
-- Regime filter live, currently scoring ~93/100 (risk-on), so it applies no
-  brake. It only bites if conditions deteriorate.
+- `enforce_diversification` is **false** in the live ConfigMap (late Oct
+  2026) — agents may hold the same coin. It has flipped before; check the
+  live ConfigMap before trusting this.
+- **Regime filter switched OFF** (`regime_filter_enabled: false`, 30 Nov
+  2026, owner's call, meant as temporary). It had read 0/100 for a week (BTC
+  −18.5% over 20 days, 0 of 25 coins above their 50-day average), and Claude
+  was choosing buys hourly only for the brake to reject them. Clean-data
+  backtest (30 Nov 2026, live config, six 60-day windows) came back the same
+  day and strongly favours the brake: dip_anytime −8.7% avg with it on vs
+  −26.0% off (worst drop −25% vs −51%); dip −3.8% vs −17.2% (−23% vs −41%).
+  On beat off in 11 of 12 window/strategy pairs; in the most recent window
+  brake-off lost 49% / 38%. "Half size in risk-off" lands in between. The
+  brake does not make either strategy profitable - it limits the damage.
 - Crypto no longer has owner-waking-hours quiet cadence — same pacing 24/7.
   See "Cost control" above for why, and for the cost-vs-profit breaker that
   now guards the other side of that trade-off on a live account.
@@ -590,23 +790,36 @@ Postgres, no broker credentials, no Claude calls, run with
 `../.venv/bin/python3 run.py` or `sweep.py`.
 
 - **Reuses the actual production functions**, not reimplementations —
-  `major_coins.rank_by_momentum()` and `market_regime.score_from_closes()`
-  were split out of their live-fetching wrappers (`screen()`/`compute()`)
-  specifically so both the live Controller and the backtester call the exact
-  same math. A backtest result measuring different logic than what runs live
-  would be worse than no backtester at all.
+  `major_coins.rank_by_momentum()`, `market_regime.score_from_closes()`,
+  `risk.validate_proposal()` (sizing, guardrail, daily-loss halt), and the
+  exit maths `risk.compute_stop()` / `risk.take_profit_price()` (moved out of
+  `app.py` into `risk.py` for exactly this reason; `app.py` re-exports them).
+  A backtest result measuring different logic than what runs live would be
+  worse than no backtester at all.
 - **Does not replay Claude's judgement.** Re-running Claude against a year of
   history costs real money per run and isn't reproducible. `strategy.py`
-  stands in a deliberately naive rule ("buy the top-ranked candidate when
-  there's cash") purely to test whether the scaffolding underneath Claude has
-  any edge on its own — not a claim about what Claude would have picked.
-- **Known limitations, stated in the code, not hidden**: daily-bar
-  approximation of the trailing stop (a day's high/low stands in for the
-  intraday peak/trigger — standard practice for a daily-bar backtest, not a
-  replay of the real 60-second check), no fees/slippage modeled yet (the
-  single most common real cause of backtest results looking better than live
-  ever will), no dip-buy guardrail (needs intraday data daily bars don't
-  have).
+  stands in simple rules — `momentum` (what live does: top climbers, falling
+  coins dropped) and `dip` (≥5% below the 7-day high and 1-4% up off the
+  2-day low) — to test whether a selection rule plus the scaffolding has any
+  edge on its own. Not a claim about what Claude would have picked.
+- **Models what live does:** up to `1/max_position_pct` positions at once,
+  each sized at 25% of total capital; $10 take-profit, profit give-back
+  guard and trailing stop (7.5% — the median Claude sets live); regime brake;
+  and trading costs (`cost_per_side_pct`, default 0.40% = 0.25% taker fee +
+  ~half the typical spread). `cost_per_side_pct: 0` shows what the paper
+  account would report.
+- **Known limitations, stated in the code, not hidden**: daily bars, so the
+  order of a day's high and low is unknown — exits are resolved
+  pessimistically (stop before take-profit on a day that touches both); buys
+  fill at the day's close; the 24h guardrail uses a daily approximation.
+- **First strategy comparison (Oct 2026, six 60-day windows, live costs):**
+  momentum averaged **−7.4%** (won 1 of 6), dip-buying **+2.4% to +4.9%**
+  across 3/5/8% variants (won 3–4 of 6), holding Bitcoin −2.6%. Dip beat
+  momentum in 4 of the 5 windows where either traded, and the three dip
+  variants landing close together is the reassuring part — the result isn't
+  hanging on one tuned number. Costs matter enormously: dip-buying makes
+  ~37 round trips per agent per 60 days, and if trading were free it would
+  have averaged +8.9% instead of +2.4%.
 - `sweep.py` runs several config variants across multiple non-overlapping
   historical windows and prints a comparison table — built specifically
   because a single-window result already caught itself lying once: an 8%
@@ -641,17 +854,16 @@ Roughly in priority order.
 7. **Correlation is only per-symbol.** Two agents can hold INTC and AMD — both
    semiconductors — which is one bet wearing two hats.
 8. **No market-holiday awareness.** Thanksgiving looks like a normal weekday.
-9. **Backtester exists now (`backtester/`) but stops at Phase 4.** It answers
-   "does the deterministic scaffolding have edge on its own" — it does not
-   yet model fees/slippage, doesn't have the dip-buy guardrail (needs
-   intraday data), and Phase 5 (replaying real logged Claude decisions
-   instead of the naive strategy stub) needs months more of live
-   `decisions` history to be meaningful. Still the single highest-value
-   *partially*-unbuilt thing.
-10. **Two identical agents.** Both run the same prompt against the same
-   shortlist and reliably reach the same conclusion. They are capital buckets,
-   not competing strategies. Genuine diversity would mean giving them
-   *different* strategies, not identical ones and hoping they diverge.
+9. **Backtester can't judge Claude.** It now models costs, multiple
+   positions and every live exit rule, but replaying real logged Claude
+   decisions (Phase 5) still needs months more of live `decisions` history.
+   Until then a live paper A/B between differently-styled agents is the only
+   way to measure Claude's judgement on top of a rule.
+10. **Agents now have different styles (momentum vs dip), but new ones don't.**
+   Pool-spawned agents default to momentum. If the A/B settles on a winner,
+   decide how spawns should pick a style rather than leaving the default.
+   Also: Flask's `jsonify` sorts shortlist keys alphabetically, so the ranking
+   order never reaches the agent - Claude sees the numbers, not the rank.
 11. **Time-of-day analysis is possible but unbuilt.** All the data is being
    collected; nothing queries it yet. Crypto does not write to `market_scans`
    at all, which would need fixing first.

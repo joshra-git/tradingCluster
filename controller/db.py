@@ -72,19 +72,71 @@ def heartbeat(name):
         cur.execute("UPDATE agents SET last_heartbeat = now() WHERE name = %s", (name,))
 
 
-def record_trade(agent_id, client_order_id, symbol, side, qty, stop_loss_pct, reasoning, status="proposed"):
+# Quantities and prices were NUMERIC(14,4) - four decimal places. Fine for
+# shares, broken for crypto: SHIB at $0.0000105 stores as 0.0000, and
+# enforce_exits() skips any position whose entry price is 0, so a SHIB buy
+# would have had NO stop-loss and NO take-profit. Widened to 12 decimals
+# (Oct 2026, before any sub-cent coin was ever bought). Only ever widens.
+_HIGH_PRECISION_COLUMNS = {
+    "positions": ("qty", "avg_entry_price", "last_price", "high_water_mark"),
+    "trades": ("qty", "filled_price"),
+    "shortlist_cache": ("price",),
+}
+
+
+def ensure_numeric_precision():
+    with get_conn() as conn:
+        cur = conn.cursor()
+        for table, cols in _HIGH_PRECISION_COLUMNS.items():
+            for col in cols:
+                cur.execute("SELECT numeric_scale FROM information_schema.columns "
+                            "WHERE table_name = %s AND column_name = %s", (table, col))
+                row = cur.fetchone()
+                if row and row[0] is not None and row[0] < 12:
+                    cur.execute(f"ALTER TABLE {table} ALTER COLUMN {col} TYPE NUMERIC(28,12)")
+
+
+def ensure_trades_columns():
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("ALTER TABLE trades ADD COLUMN IF NOT EXISTS est_cost NUMERIC(18,4)")
+
+
+def record_trade(agent_id, client_order_id, symbol, side, qty, stop_loss_pct, reasoning,
+                  status="proposed", est_cost=None):
     """Insert is idempotent on client_order_id - a retried proposal with the same id
-    just returns the existing row instead of creating a duplicate."""
+    just returns the existing row instead of creating a duplicate.
+
+    est_cost is what the buy was expected to cost at proposal time. Recorded so
+    several buys can be in flight at once without overspending: until a fill is
+    confirmed the agent's balance still shows money that is already committed,
+    and this is what lets the next proposal subtract it."""
     with get_conn() as conn:
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute(
-            """INSERT INTO trades (agent_id, client_order_id, symbol, side, qty, stop_loss_pct, reasoning, status)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """INSERT INTO trades (agent_id, client_order_id, symbol, side, qty, stop_loss_pct,
+                                   reasoning, status, est_cost)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (client_order_id) DO UPDATE SET client_order_id = EXCLUDED.client_order_id
                RETURNING *""",
-            (agent_id, client_order_id, symbol, side, qty, stop_loss_pct, reasoning, status),
+            (agent_id, client_order_id, symbol, side, qty, stop_loss_pct, reasoning, status, est_cost),
         )
         return cur.fetchone()
+
+
+def agent_pending_buy_value(agent_id):
+    """Dollars this agent has already committed to buys that haven't filled yet.
+    Subtracting this from the ledger balance is what makes concurrent buys safe -
+    the old guard instead allowed only ONE order in flight, which was correct but
+    blunt: it also meant a single unfillable order stranded the whole agent."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT COALESCE(SUM(COALESCE(est_cost, 0)), 0) FROM trades
+            WHERE agent_id = %s AND side = 'buy' AND status = 'accepted'
+              AND alpaca_order_id IS NOT NULL
+        """, (agent_id,))
+        return float(cur.fetchone()[0] or 0)
 
 
 def update_trade_status(client_order_id, status, reject_reason=None, alpaca_order_id=None,
@@ -441,6 +493,29 @@ def agent_asset_class(agent):
     return strategy.get("asset_class", "stocks")
 
 
+def agent_style(agent):
+    """How this agent picks coins: "momentum" (buy steady climbers - the
+    original approach, and the default for any agent without a style), "dip"
+    (buy established coins bouncing off a recent low) or "dip_anytime" (buy
+    established coins well below their recent highs without waiting for a
+    bounce - the owner's rule). Stored alongside
+    asset_class in the strategy blob. New pool-spawned agents get no style, so
+    they default to momentum."""
+    return (agent.get("strategy") or {}).get("style", "momentum")
+
+
+def set_agent_style(agent_name, style):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """UPDATE agents SET strategy = COALESCE(strategy, '{}'::jsonb) || jsonb_build_object('style', %s::text),
+                                 updated_at = now()
+               WHERE name = %s""",
+            (style, agent_name),
+        )
+        return cur.rowcount
+
+
 def symbols_claimed_by_others(agent_id):
     """Symbols another agent has already committed to - either holding outright,
     or with an order submitted that hasn't filled yet. Both count as 'taken',
@@ -779,6 +854,43 @@ def spawn_sibling_transaction(parent_name, child_name, amount, strategy):
         return child
 
 
+def agent_position_value(agent_id):
+    """Current market value of everything this agent holds. Added so position
+    sizing can be a slice of the agent's TOTAL capital rather than of whatever
+    cash is left over - see the comment in risk.validate_proposal()."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT COALESCE(SUM(qty * COALESCE(last_price, avg_entry_price, 0)), 0)
+            FROM positions WHERE agent_id = %s AND qty > 0
+        """, (agent_id,))
+        return float(cur.fetchone()[0] or 0)
+
+
+def nonexecutable_symbols(hours=24, min_failures=2):
+    """Symbols whose orders keep being submitted and never filling.
+
+    Alpaca reports these as perfectly tradable - ACTIVE, tradable=True, sane
+    minimum order size, live quoted spread - and they still never execute
+    (RENDER/USD and LDO/USD both did exactly this). Since no metadata
+    distinguishes them in advance, the only real evidence is an order that
+    failed to fill, which sync_orders() already records. Learn from that
+    rather than maintaining a hand-curated blocklist that can never keep up.
+
+    Requires min_failures so a single transient timeout can't ban a good coin,
+    and only looks at a recent window so a symbol that starts working again
+    is retried rather than banned forever."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT symbol FROM trades
+            WHERE status = 'failed' AND reject_reason LIKE 'never filled%%'
+              AND created_at > now() - make_interval(hours => %s)
+            GROUP BY symbol HAVING count(*) >= %s
+        """, (hours, min_failures))
+        return {r[0] for r in cur.fetchall()}
+
+
 def ensure_telegram_state_table():
     with get_conn() as conn:
         cur = conn.cursor()
@@ -812,3 +924,90 @@ def set_telegram_offset(value):
                ON CONFLICT (id) DO UPDATE SET last_update_id = EXCLUDED.last_update_id"""
             , (value,)
         )
+
+
+# --- daily competition ------------------------------------------------------
+# competition_baseline holds each agent's total value at the start of the
+# current competition day; competition_days records each finished day. A day
+# "ends" whenever the nightly scoring job runs, so if the host was off and a
+# night was missed, that day simply runs long - the stored start value stays
+# honest either way.
+
+def ensure_competition_tables():
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS competition_baseline (
+                agent_name TEXT PRIMARY KEY,
+                value NUMERIC(18,4) NOT NULL,
+                set_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS competition_days (
+                ended_at TIMESTAMPTZ NOT NULL,
+                agent_name TEXT NOT NULL,
+                start_value NUMERIC(18,4) NOT NULL,
+                end_value NUMERIC(18,4) NOT NULL,
+                pct NUMERIC(10,4) NOT NULL,
+                won BOOLEAN NOT NULL DEFAULT false,
+                PRIMARY KEY (ended_at, agent_name)
+            )
+        """)
+
+
+def competition_baselines():
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT agent_name, value, set_at FROM competition_baseline")
+        return {r[0]: (float(r[1]), r[2]) for r in cur.fetchall()}
+
+
+def set_competition_baseline(agent_name, value):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO competition_baseline (agent_name, value, set_at) VALUES (%s, %s, now())
+            ON CONFLICT (agent_name) DO UPDATE SET value = EXCLUDED.value, set_at = now()
+        """, (agent_name, value))
+
+
+def record_competition_day(ended_at, rows):
+    """rows: [(agent_name, start_value, end_value, pct, won), ...]"""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        for name, start, end, pct, won in rows:
+            cur.execute("""
+                INSERT INTO competition_days (ended_at, agent_name, start_value, end_value, pct, won)
+                VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING
+            """, (ended_at, name, start, end, pct, won))
+
+
+def current_king():
+    """Winner of the most recently scored day, or None before anyone has won."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT agent_name FROM competition_days
+            WHERE won AND ended_at = (SELECT max(ended_at) FROM competition_days)
+            LIMIT 1
+        """)
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
+def competition_record(agent_name):
+    """(total wins, current winning streak) for one agent."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT count(*) FROM competition_days WHERE agent_name = %s AND won", (agent_name,))
+        wins = cur.fetchone()[0]
+        cur.execute("""
+            SELECT won FROM competition_days WHERE agent_name = %s ORDER BY ended_at DESC
+        """, (agent_name,))
+        streak = 0
+        for (won,) in cur.fetchall():
+            if not won:
+                break
+            streak += 1
+        return int(wins), streak

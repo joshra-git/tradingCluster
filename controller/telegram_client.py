@@ -9,6 +9,7 @@ onto the fill-handling code, and a bad token must never be able to break a
 trade or crash the Controller.
 """
 import html
+import math
 import logging
 import os
 from datetime import datetime, timezone
@@ -87,6 +88,58 @@ def get_updates(timeout=8):
     return messages
 
 
+_STYLE_LABEL = {"momentum": "buys climbers", "dip": "buys dips after a bounce",
+                "dip_anytime": "buys dips, no waiting"}
+
+
+def _agent_label(a):
+    """'agent-002 (buys dips)' - with agents on different strategies, the bare
+    name tells the owner nothing about which approach is doing what."""
+    label = _STYLE_LABEL.get(a.get("style"))
+    crown = "\U0001F451 " if a.get("king") else ""
+    return crown + _esc(f"{a['name']} ({label})" if label else a["name"])
+
+
+def notify_competition(rows, styles, records, cfg, hours, king_buy_pct=None):
+    """Nightly scoreboard. rows: [[name, start, end, pct, won], ...] best first.
+    records: {name: (total_wins, current_streak)}."""
+    goal = cfg["competition_goal_pct"]
+    winner = rows[0]
+    lines = ["\U0001F3C6 <b>Daily competition</b>"]
+    if hours > 30:
+        lines.append(f"<i>(this round ran {hours / 24:.1f} days - the system missed a night)</i>")
+    lines.append("")
+    for name, start, end, pct, won in rows:
+        label = _agent_label({"name": name, "style": styles.get(name), "king": won})
+        lines.append(f"{'<b>' if won else ''}{label}: {pct:+.2f}% "
+                     f"({'+' if end >= start else '-'}${abs(end - start):,.2f}){'</b>' if won else ''}")
+    lines.append("")
+    hit = [r[0] for r in rows if r[3] >= goal]
+    if hit:
+        lines.append(f"\U0001F3AF Goal of +{goal:g}% a day: <b>made it</b> - {_esc(', '.join(hit))}!")
+    else:
+        lines.append(f"\U0001F3AF Goal of +{goal:g}% a day: nobody made it this round.")
+    king_pct = (king_buy_pct if king_buy_pct is not None else cfg["competition_king_position_pct"]) * 100
+    chal_pct = cfg["competition_challenger_position_pct"] * 100
+    streak = records.get(winner[0], (0, 0))[1]
+    streak_txt = f" - {streak} wins in a row, so its limit has grown" if streak > 1 else ""
+    lines.append(f"\U0001F451 <b>{_esc(winner[0])}</b> is king tomorrow: it can put up to {king_pct:.0f}% "
+                 f"of its money into each buy{streak_txt}. The others: {chal_pct:.0f}%.")
+    tally = []
+    for name, *_ in rows:
+        wins, streak = records.get(name, (0, 0))
+        tally.append(f"{_esc(name)} {wins} win{'s' if wins != 1 else ''}"
+                     + (f" ({streak} in a row)" if streak > 1 else ""))
+    lines.append("Wins so far: " + ", ".join(tally) + ".")
+    lines.append("")
+    lines.append(_footer())
+    _send("\n".join(lines))
+
+
+def _footer():
+    return "<i>Paper account (practice money)</i>" if IS_PAPER else "\u26a0\ufe0f <b>LIVE account - real money</b>"
+
+
 def _send(text):
     if not BOT_TOKEN or not CHAT_ID:
         return
@@ -116,13 +169,6 @@ def _esc(text):
     return html.escape(str(text))
 
 
-def _trim(text, limit=400):
-    if not text:
-        return None
-    text = text if len(text) <= limit else text[:limit].rstrip() + "..."
-    return _esc(text)
-
-
 def _held_duration(opened_at):
     if not opened_at:
         return None
@@ -138,86 +184,64 @@ def _held_duration(opened_at):
     return f"{days} day{'s' if days != 1 else ''}"
 
 
-def _auto_exit_cause(reason):
-    """Translates enforce_exits()'s technical reason string into one plain
-    sentence. Matched by prefix against the actual rule, not re-derived, so
-    it can't say something different from what really happened."""
-    if reason.startswith("profit lock"):
-        return ("It had made a solid gain, so the safety net switched to a tighter "
-                 "trail to protect that profit — then it turned and dropped back, "
-                 "so it sold rather than risk giving the gain back.")
-    if reason.startswith("trailing stop"):
-        return ("It had climbed, then turned and started dropping back — the "
-                 "automatic safety net locked in the gain before it fell further.")
-    if reason.startswith("stop-loss hit"):
-        return ("It dropped too far below what we paid, so the automatic safety "
-                 "net sold it to limit the loss.")
-    if reason.startswith("take-profit hit"):
-        return ("It hit the profit target we'd set, so the automatic safety net "
-                 "sold it to lock that in.")
-    return _esc(reason)
+def _price(p):
+    """$273.90, $0.02368, $0.00001050 - enough digits to be meaningful for
+    any coin, never scientific notation."""
+    if p >= 1:
+        return f"${p:,.2f}"
+    if p <= 0:
+        return "$0"
+    decimals = max(4, -math.floor(math.log10(p)) + 3)
+    return f"${p:.{decimals}f}"
 
 
 def notify_buy(agent_name, symbol, qty, price, balance_before, balance_after,
                 stop_loss_pct=None, reasoning=None):
-    coin = _coin_name(symbol)
-    agent_name = _esc(agent_name)
     cost = balance_before - balance_after
-    pct = (cost / balance_before * 100) if balance_before else 0
-
-    lines = [
-        f"\U0001F7E2 <b>Bought some {coin}</b>",
-        "",
-        f"\U0001F4B5 Spent: <b>${cost:,.2f}</b> ({pct:.0f}% of {agent_name}'s money)",
-        f"\U0001F4C8 Price: ${price:,.4f} each, for {qty:g} {coin}",
-        f"\U0001F4B0 Cash {agent_name} has left: ${balance_after:,.2f}",
-    ]
-
+    lines = [f"\U0001F7E2 <b>{_esc(agent_name)} bought {_coin_name(symbol)}: ${cost:,.2f}</b>"]
     if stop_loss_pct:
-        stop_price = price * (1 - stop_loss_pct / 100)
-        lines += ["", f"\U0001F6E1 Safety net: if it drops to ${stop_price:,.4f} "
-                       f"(−{stop_loss_pct:.0f}%), it'll sell automatically to limit the loss."]
-
-    reasoning = _trim(reasoning)
-    if reasoning:
-        lines += ["", f"\U0001F4AC <i>Why: {reasoning}</i>"]
-
+        stop = price * (1 - stop_loss_pct / 100)
+        # The stop trails the highest price since buying, so this is only its
+        # starting level - say so, or a later sale above it looks wrong.
+        lines.append(f"Bought at {_price(price)} · auto-sells at {_price(stop)} "
+                     f"({stop_loss_pct:g}% lower, rises if the price does)")
+    else:
+        lines.append(f"Bought at {_price(price)}")
     _send("\n".join(lines))
+
+
+# First matching prefix of enforce_exits()'s reason string -> a few words.
+_SHORT_CAUSE = [
+    ("take profit", "hit its profit target"),
+    ("profit lock", "locked in a gain"),
+    ("trailing stop", "safety net"),
+    ("stop-loss", "safety net"),
+    ("closed outside", "sold outside the system"),
+]
 
 
 def notify_sell(agent_name, symbol, qty, price, entry_price, balance_after,
                  is_auto_exit, opened_at=None, cause_reason=None, reasoning=None):
     coin = _coin_name(symbol)
-    agent_name = _esc(agent_name)
-    proceeds = qty * price
-
     if entry_price:
         pnl = (price - entry_price) * qty
-        pnl_pct = (price - entry_price) / entry_price * 100
-        won = pnl >= 0
-        emoji = "\U0001F4B0" if won else "\U0001F53B"
-        verb = "made" if won else "lost"
-        headline = f"{emoji} <b>Sold {coin} — {verb} ${abs(pnl):,.2f} ({pnl_pct:+.1f}%)</b>"
+        pct = (price - entry_price) / entry_price * 100
+        icon = "\U0001F4B0" if pnl >= 0 else "\U0001F53B"
+        head = (f"{icon} <b>{_esc(agent_name)} sold {coin}: "
+                f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f} ({pct:+.1f}%)</b>")
     else:
-        headline = f"\U0001F53B <b>Sold {coin}</b>"
-
-    lines = [headline, "", f"Got: ${proceeds:,.2f} for {qty:g} {coin}"]
-
+        head = f"\U0001F53B <b>{_esc(agent_name)} sold {coin}</b>"
+    details = [f"got ${qty * price:,.2f}"]
     held = _held_duration(opened_at)
     if held:
-        lines.append(f"⏱ Held for: {held}")
-
-    lines.append(f"\U0001F4B0 Cash {agent_name} has now: ${balance_after:,.2f}")
-
+        details.append(f"held {held}")
     if is_auto_exit and cause_reason:
-        lines += ["", f"\U0001F6E1 <i>Why: {_auto_exit_cause(cause_reason)}</i>",
-                  "<i>(this happens automatically — nobody had to decide anything)</i>"]
-    else:
-        reasoning = _trim(reasoning)
-        if reasoning:
-            lines += ["", f"\U0001F4AC <i>Why: {reasoning}</i>"]
-
-    _send("\n".join(lines))
+        cause = next((c for prefix, c in _SHORT_CAUSE if cause_reason.startswith(prefix)), None)
+        if cause:
+            details.append(cause)
+    elif not is_auto_exit:
+        details.append("agent's choice")
+    _send(head + "\n" + " · ".join(details))
 
 
 _REGIME_NOTE = {
@@ -233,118 +257,72 @@ def regime_line(asset_class_label, score, regime):
 
 
 def notify_status(total_now, total_at_start, pool_balance, regime_lines, agents_data):
-    """Reply to an on-demand /status message - deliberately NOT the same shape
-    as the daily summary. That one is framed around '24 hours' because it's a
-    daily digest; this one is a live 'how's it doing right now' check, so it's
-    framed around performance since this run started and what's actually held
-    this second, not a rolling day window.
-
-    agents_data: list of {name, cash, invested, positions: [{symbol, pnl_pct,
-    pnl_dollar, stop_price, stop_pct, room_to_stop_pct, profit_locked}]}."""
-    lines = ["\U0001F4CA <b>Status right now</b>", ""]
-
+    """On-demand /status: how it's doing since this run started, and what's
+    held right now. Kept to the key numbers."""
     if total_at_start:
         change = total_now - total_at_start
         pct = change / total_at_start * 100
-        arrow = "\U0001F4C8" if change >= 0 else "\U0001F4C9"
-        verb = "Up" if change >= 0 else "Down"
-        lines.append(f"{arrow} <b>{verb} ${abs(change):,.2f} ({pct:+.1f}%)</b> since this run started")
+        head = (f"\U0001F4CA <b>${total_now:,.2f}</b> ({'+' if change >= 0 else '-'}${abs(change):,.2f}, "
+                f"{pct:+.1f}% since start)")
     else:
-        lines.append("(not enough history yet to show overall performance)")
-    lines.append(f"Total value right now: <b>${total_now:,.2f}</b>")
-
-    lines.append("")
-    lines.append("<b>Your bots:</b>")
+        head = f"\U0001F4CA <b>${total_now:,.2f}</b>"
+    lines = [head, ""]
     for a in agents_data:
-        total = a["cash"] + a["invested"]
-        lines.append(f"• <b>{_esc(a['name'])}</b>: ${a['cash']:,.2f} cash "
-                      f"+ ${a['invested']:,.2f} in coins = ${total:,.2f}")
+        lines.append(f"• {_agent_label(a)}: ${a['cash']:,.2f} cash + ${a['invested']:,.2f} in coins")
 
-    lines.append("")
-    lines.append("<b>Coins owned:</b>")
-    table_lines = []
-    any_locked = False
+    table_lines, any_locked, target = [], False, 0
     for a in agents_data:
         if not a["positions"]:
             continue
         if table_lines:
             table_lines.append("")
         table_lines.append(_esc(a["name"]))
-        table_lines.append(f"{'Coin':<6}{'%':>7}{'$':>9}{'Sells@':>10}")
+        table_lines.append(f"{'Coin':<6}{'Now $':>9}{'To go':>9}")
         for p in a["positions"]:
-            coin = _coin_name(p["symbol"])
             lock_mark = "*" if p.get("profit_locked") else ""
             any_locked = any_locked or p.get("profit_locked")
-            table_lines.append(f"{coin:<6}{p['pnl_pct']:>+6.1f}%{p['pnl_dollar']:>+9.2f}"
-                                f"{p['stop_price']:>9.4f}{lock_mark}")
+            target = target or p.get("target_dollar") or 0
+            to_go = f"{p.get('to_target_dollar', 0):>+9.2f}" if p.get("target_dollar") else f"{'-':>9}"
+            table_lines.append(f"{_coin_name(p['symbol']):<6}{p['pnl_dollar']:>+9.2f}{to_go}{lock_mark}")
     if table_lines:
-        # <pre> is Telegram's only way to render fixed-width columns that
-        # actually line up - plain text collapses the padding spaces.
-        lines.append("<pre>" + "\n".join(table_lines) + "</pre>")
-        lines.append("<i>Sells@ is the price that would trigger an automatic sell right now"
-                      + (" — * means a real gain is already locked in with a tighter trail"
-                         if any_locked else "") + ".</i>")
+        # <pre> is Telegram's only way to get fixed-width columns that line up.
+        lines += ["", "<pre>" + "\n".join(table_lines) + "</pre>"]
+        legend = []
+        if target:
+            legend.append(f"To go = profit still needed to auto-sell at ${target:,.0f}")
+        if any_locked:
+            legend.append("* = gain locked in")
+        if legend:
+            lines.append("<i>" + ". ".join(legend) + ".</i>")
     else:
-        lines.append("Nothing right now - it's all sitting as cash.")
+        lines += ["", "No coins held - all cash."]
 
     if regime_lines:
-        lines.append("")
-        lines.extend(regime_lines)
-
+        lines += [""] + regime_lines
     if pool_balance and pool_balance > 0.01:
-        lines.append("")
-        lines.append(f"\U0001F4B5 Cash not yet assigned to a bot: ${pool_balance:,.2f}")
-
-    lines.append("")
-    lines.append("Paper (practice) account — not real money yet." if IS_PAPER
-                 else "⚠️ LIVE account — this is real money.")
+        lines.append(f"Unassigned cash: ${pool_balance:,.2f}")
+    lines += ["", _footer()]
     _send("\n".join(lines))
 
 
 def notify_daily_summary(total_now, total_24h_ago, buys, sells, realised_pnl_24h,
                           regime_lines, agents_data):
-    """agents_data: list of {name, balance, positions: [{symbol, pnl_pct}]}."""
-    lines = [
-        "\U0001F4CA <b>Your 24-hour update</b>",
-        "",
-        f"Everything you have (cash + coins held): <b>${total_now:,.2f}</b>",
-    ]
+    """Nightly 24-hour digest, kept to the key numbers.
+    agents_data: list of {name, balance, positions: [{symbol, pnl_pct}]}."""
+    head = f"\U0001F4CA <b>Daily update: ${total_now:,.2f}</b>"
     if total_24h_ago:
         change = total_now - total_24h_ago
-        pct = change / total_24h_ago * 100
-        arrow = "\U0001F4C8" if change >= 0 else "\U0001F4C9"
-        word = "Up" if change >= 0 else "Down"
-        lines.append(f"{arrow} <b>{word} ${abs(change):,.2f} ({pct:+.1f}%)</b> over the last 24 hours")
-    else:
-        lines.append("(not enough history yet to show a 24-hour change)")
-
-    lines.append("")
+        head += f" ({'+' if change >= 0 else '-'}${abs(change):,.2f}, {change / total_24h_ago * 100:+.1f}% in 24h)"
+    trades = f"{buys} buy{'s' if buys != 1 else ''}, {sells} sell{'s' if sells != 1 else ''}"
     if sells:
-        verb = "made" if realised_pnl_24h >= 0 else "lost"
-        lines.append(f"Sold something {sells} time(s) in the last 24h — {verb} "
-                      f"${abs(realised_pnl_24h):,.2f} on those trades")
-    else:
-        lines.append("Nothing was sold in the last 24 hours")
-    lines.append(f"Bought something new {buys} time(s)")
-
-    if regime_lines:
-        lines.append("")
-        lines.extend(regime_lines)
-
-    lines.append("")
-    lines.append("<b>Your bots right now:</b>")
+        trades += f" ({'+' if realised_pnl_24h >= 0 else '-'}${abs(realised_pnl_24h):,.2f} on sales)"
+    lines = [head, trades, ""]
     for a in agents_data:
-        lines.append(f"• <b>{_esc(a['name'])}</b>: ${a['balance']:,.2f} cash")
-        if a["positions"]:
-            for p in a["positions"]:
-                arrow = "\U0001F4C8" if p["pnl_pct"] >= 0 else "\U0001F4C9"
-                lines.append(f"   {arrow} {_coin_name(p['symbol'])}: {p['pnl_pct']:+.1f}%")
-        else:
-            lines.append("   (holding nothing right now)")
-
-    lines.append("")
-    lines.append("This is still a paper (practice) account — no real money yet." if IS_PAPER
-                 else "⚠️ This is a LIVE account — this is real money.")
+        held = ", ".join(f"{_coin_name(p['symbol'])} {p['pnl_pct']:+.1f}%" for p in a["positions"]) or "no coins"
+        lines.append(f"• {_agent_label(a)}: ${a['balance']:,.2f} cash; {held}")
+    if regime_lines:
+        lines += [""] + regime_lines
+    lines += ["", _footer()]
     _send("\n".join(lines))
 
 

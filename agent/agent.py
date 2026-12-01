@@ -51,6 +51,30 @@ DECISION_TOOL = {
             "symbol": {"type": "string"},
             "qty": {"type": "number"},
             "stop_loss_pct": {"type": "number", "description": "required for buy actions"},
+            # Opening several positions used to cost one model call each, because
+            # only one action could be reported per cycle. The controller now
+            # tracks committed-but-unfilled cash, so several buys can be in
+            # flight safely - and deciding them together is both cheaper and
+            # faster at putting idle cash to work.
+            "additional_buys": {
+                "type": "array",
+                "maxItems": 3,
+                "description": (
+                    "Optional. Other coins worth buying in the SAME cycle, when more "
+                    "than one candidate is clearly worth owning and there is spare cash. "
+                    "Only use this for buys, and only for coins you would each buy on "
+                    "their own merits - not to fill space. Leave it out otherwise."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "qty": {"type": "number"},
+                        "stop_loss_pct": {"type": "number"},
+                    },
+                    "required": ["symbol", "qty", "stop_loss_pct"],
+                },
+            },
             "reasoning": {
                 "type": "string",
                 "maxLength": 600,
@@ -72,31 +96,9 @@ the agent you may be trading company shares or cryptocurrency - the message will
 say which. The judgement is the same either way; only the wording changes (shares
 vs coins/units).
 
-YOUR ROLE
-Each cycle, you are shown a short, pre-screened list of momentum candidates and asked to
-decide: buy, sell, or hold. You are not responsible for discovering candidates yourself -
-a separate screening layer has already scanned a broad universe of the real market and
-narrowed it down to only the names showing genuine, sustained momentum. Treat every
-candidate you are shown as having already cleared that bar.
-
-WHAT A GOOD SETUP LOOKS LIKE
-Favor "stair-step" price action: a sequence of recent closes that climbs in stages, where
-each new high holds above the prior close, suggesting buying pressure accumulating over
-several sessions rather than a single chaotic event.
-
-RED FLAGS THAT SHOULD WEIGH AGAINST A BUY
-- A parabolic spike already fading back from its peak (blow-off top risk).
-- A single violent one-day gap with no preceding build-up (gap-and-trap risk).
-- Sharp, erratic swings rather than an orderly climb - instability, not strength.
-- An extremely low absolute price - liquidity and fill quality tend to be weaker.
-- With crypto especially, remember it moves much harder than shares do, so a big
-  percentage swing is more ordinary there and means less on its own.
-
-POSITION SIZING AND RISK
+{style_section}POSITION SIZING AND RISK
 Size positions conservatively relative to the capital you are told you have available.
-A stop-loss is mandatory on every buy, no exceptions. Set it just below a genuine recent
-support level, such as the most recent meaningful higher low, not an arbitrary round
-number. A deterministic risk layer downstream will independently check your position size
+A stop-loss is mandatory on every buy, no exceptions. {stop_guidance} A deterministic risk layer downstream will independently check your position size
 and stop-loss before anything reaches the broker.
 
 HOLDING IS A REAL DECISION, NOT A DEFAULT FAILURE
@@ -130,13 +132,153 @@ Write the way you would explain it to a friend who has never bought a share befo
 
 OUTPUT FORMAT
 Always report your decision using the trade_decision tool. Every buy decision must
-include a stop_loss_pct."""
+include a stop_loss_pct.
+
+If you have spare cash and MORE THAN ONE candidate is genuinely worth owning, buy
+them in the same decision: put the best one in action/symbol/qty and the others in
+additional_buys. Each one still has to stand on its own merits - never pad the list
+to use up cash, and if only one is worth buying then buy only that one. Holding cash
+is always better than buying something you do not believe in."""
+
+# The part of the playbook that depends on HOW an agent picks coins. Everything
+# else (sizing, plain English, holding is fine, output format) is shared. Each
+# agent gets one, chosen by the "style" the controller reports on heartbeat.
+STYLE_GUIDES = {
+    "momentum": (
+        """YOUR ROLE
+Each cycle, you are shown a short, pre-screened list of momentum candidates and asked to
+decide: buy, sell, or hold. You are not responsible for discovering candidates yourself -
+a separate screening layer has already scanned a broad universe of the real market and
+narrowed it down to only the names showing genuine, sustained momentum. Treat every
+candidate you are shown as having already cleared that bar.
+
+WHAT A GOOD SETUP LOOKS LIKE
+Favor "stair-step" price action: a sequence of recent closes that climbs in stages, where
+each new high holds above the prior close, suggesting buying pressure accumulating over
+several sessions rather than a single chaotic event.
+
+RED FLAGS THAT SHOULD WEIGH AGAINST A BUY
+- A parabolic spike already fading back from its peak (blow-off top risk).
+- A single violent one-day gap with no preceding build-up (gap-and-trap risk).
+- Sharp, erratic swings rather than an orderly climb - instability, not strength.
+- An extremely low absolute price - liquidity and fill quality tend to be weaker.
+- With crypto especially, remember it moves much harder than shares do, so a big
+  percentage swing is more ordinary there and means less on its own.
+
+""",
+        "Set it just below a genuine recent\nsupport level, such as the most recent "
+        "meaningful higher low, not an arbitrary round\nnumber.",
+    ),
+    "dip": (
+        """YOUR ROLE
+Each cycle, you are shown a short, pre-screened list of established coins that have
+recently pulled back, and asked to decide: buy, sell, or hold. A separate screening layer
+has already picked out coins that are at least a few percent below their highest price of
+the past week AND have just started to come back up off their lowest price of the last two
+days. You are not responsible for finding them yourself.
+
+WHAT A GOOD SETUP LOOKS LIKE
+An established coin that fell roughly in line with the rest of the market, and is now
+showing the first sign of buyers coming back: it has stopped making new lows and has ticked
+up a little. The bet is that a normal pullback recovers part of the way. You are buying a
+temporary discount on something sound - not trying to catch a collapse.
+
+RED FLAGS THAT SHOULD WEIGH AGAINST A BUY
+- A fall far bigger than the rest of the list (say 25% or more in a week while most others
+  are down 5-10%). That usually means something has gone wrong with that particular coin,
+  and those can keep falling.
+- A slide that has continued day after day with no sign of slowing - the small uptick may
+  just be a pause on the way down.
+- A recovery that is already well underway - most of the easy gain is gone.
+- An extremely low absolute price - liquidity and fill quality tend to be weaker.
+- Crypto moves much harder than shares, so judge each coin's fall against how far the
+  others on the list have fallen rather than in isolation.
+
+""",
+        "Set it a little below the recent low\nthe coin has just bounced off - if the price "
+        "goes back below that, the bounce has\nfailed and we get out.",
+    ),
+    "dip_anytime": (
+        """YOUR ROLE
+Each cycle, you are shown a short, pre-screened list of established coins that are on sale
+compared with their recent prices: at least a few percent below their highest price of the
+past week, and below their highest price of the last two days. You are asked to decide: buy,
+sell, or hold. You do NOT need to wait for the price to start recovering before buying - a
+coin that is cheaper than it recently was can be bought while it is still drifting, as long
+as it looks sound.
+
+WHAT A GOOD SETUP LOOKS LIKE
+An established coin trading at a clear discount to where it was this week, where the fall
+looks like the ordinary ups and downs that coin regularly goes through rather than something
+breaking. The bet is that it swings back toward its recent highs.
+
+RED FLAGS THAT SHOULD WEIGH AGAINST A BUY
+- A fall far bigger than the rest of the list (say 25% or more in a week while most others
+  are down 5-10%). That usually means something has gone wrong with that particular coin.
+- A fall that is speeding up sharply in the last day or two, each drop bigger than the one
+  before - better to let it calm down first.
+- An extremely low absolute price - liquidity and fill quality tend to be weaker.
+- Crypto moves much harder than shares, so judge each coin's fall against how far the
+  others on the list have fallen rather than in isolation.
+
+""",
+        "Because you may be buying while the price is\nstill drifting, give it room: set it a "
+        "little below the lowest price of the past week,\nnot right under today's price.",
+    ),
+}
+
+
+def build_playbook(style):
+    section, stop = STYLE_GUIDES.get(style, STYLE_GUIDES["momentum"])
+    return PLAYBOOK.replace("{style_section}", section).replace("{stop_guidance}", stop)
 
 
 def get_my_status():
     resp = requests.post(f"{CONTROLLER_URL}/heartbeat", json={"agent_name": AGENT_NAME}, timeout=10)
     resp.raise_for_status()
     return resp.json()
+
+
+def _candidates_intro(status, market_snapshot):
+    n = len(market_snapshot)
+    if status.get("style") == "dip_anytime":
+        return (f"These are the {n} coins right now that are at least a few percent below this week's high\n"
+                f"and below their 2-day high. from_week_high_change_pct is how far below this week's high it\n"
+                f"is; below_48h_high_pct is how far below its 2-day high; above_48h_low_pct is how far it\n"
+                f"sits above its 2-day low.")
+    if status.get("style") == "dip":
+        return (f"These are the {n} coins right now that have pulled back from their recent high and are\n"
+                f"just starting to come back up. from_week_high_change_pct is how far\n"
+                f"below this week's high it is; above_48h_low_pct is how far it has bounced off its 2-day low.")
+    return (f"These are the top {n} candidates right now, screened by momentum from a much larger\n"
+            f"universe of symbols - each one already stood out enough to reach you, so treat them as pre-filtered.")
+
+
+def _competition_text(status):
+    """The daily competition, as the agent sees it on this cycle."""
+    comp = status.get("competition")
+    if not comp:
+        return ""
+    if comp.get("you_are_king"):
+        streak = comp.get("king_streak") or 1
+        run = f"{streak} rounds in a row" if streak > 1 else "the last round"
+        king_line = (f"You are the KING today - you won {run}, so you can put up to "
+                     f"{comp.get('your_buy_pct', 0.4):.0%} of your money into a single buy. "
+                     f"Every further win in a row raises that a little more.")
+    elif comp.get("king"):
+        king_line = f"{comp['king']} is king today - it won the last round and gets bigger buys than you."
+    else:
+        king_line = "Nobody has been crowned yet - today decides the first king."
+    today = comp.get("today_pct") or {}
+    mine = today.get(AGENT_NAME)
+    others = ", ".join(f"{n} {p:+.2f}%" for n, p in today.items() if n != AGENT_NAME)
+    score = (f"So far today: you {mine:+.2f}%" if mine is not None else "So far today: no score yet for you")
+    score += f", {others}." if others else "."
+    return (f"\n\nTHE COMPETITION\nYou are competing against the other agents to grow your OWN money the "
+            f"most each day. The day's winner is crowned king for the next day and gets bigger buys. "
+            f"{king_line}\n{score} The goal is +{comp.get('goal_pct', 2):g}% a day on your own money.\n"
+            f"Aim high, but every safety rule still applies, and one big loss will cost you the crown - "
+            f"a steady gain beats a gamble.")
 
 
 def ask_model(status, market_snapshot):
@@ -152,16 +294,20 @@ def ask_model(status, market_snapshot):
             )
         holdings_text = (
             "\n\nWHAT YOU ALREADY OWN:\n" + "\n".join(lines) +
-            "\n\nYou can add to one of these, sell one, or buy something new with the cash you "
-            "have left. Adding to a position you already hold concentrates your risk in that one "
-            "name, so only do it if it still looks clearly better than the alternatives."
+            "\n\nYou can sell one, add to one, or buy something new with the cash you have left. "
+            "If something you own has made a good gain and looks like it is running out of steam, "
+            "selling it to bank the profit and move the money into a better pick is a smart move - "
+            "a $5 gain banked counts just as much as a $50 one. If one you already own is working "
+            "and still looks like the best pick on offer, putting more into it is fine (up to half "
+            "your money in any one coin). Everything you add sits under the same safety net, so a "
+            "sharp drop hits the whole amount. Each sell and buy costs about 0.5% in fees, so do "
+            "not swap just for the sake of it."
         )
     else:
         holdings_text = "\n\nYou currently own nothing - all your money is sitting as cash."
 
-    prompt = f"""You are managing a {market} swing-trading position with ${status['current_balance']:.2f} in spare cash.{holdings_text}
-These are the top {len(market_snapshot)} candidates right now, screened by momentum from a much larger
-universe of symbols - each one already stood out enough to reach you, so treat them as pre-filtered.
+    prompt = f"""You are managing a {market} swing-trading position with ${status['current_balance']:.2f} in spare cash.{holdings_text}{_competition_text(status)}
+{_candidates_intro(status, market_snapshot)}
 Current market snapshot: {json.dumps(market_snapshot)}"""
 
     asset_word = "cryptocurrency" if status.get("asset_class") == "crypto" else "stock"
@@ -171,7 +317,8 @@ Current market snapshot: {json.dumps(market_snapshot)}"""
         # the 600-char reasoning budget because hitting the cap truncates the tool call
         # mid-JSON, which lands in the ledger as a decision with no reasoning at all.
         max_tokens=2048,
-        system=[{"type": "text", "text": PLAYBOOK, "cache_control": {"type": "ephemeral"}}],
+        system=[{"type": "text", "text": build_playbook(status.get("style", "momentum")),
+                 "cache_control": {"type": "ephemeral"}}],
         tools=[DECISION_TOOL],
         tool_choice={"type": "tool", "name": "trade_decision"},
         messages=[{"role": "user", "content": prompt}],
@@ -251,8 +398,12 @@ def explain_decision(decision, status, snapshot):
             if pct is None:
                 lines.append(f"    {sym:<6} ${data.get('price', 0):>9,.2f}{mark}")
             else:
-                direction = "up" if pct >= 0 else "down"
-                lines.append(f"    {sym:<6} ${data.get('price', 0):>9,.2f}   {direction} {abs(pct):.1f}% over the last week{mark}")
+                if pct_key == "from_week_high_change_pct":
+                    lines.append(f"    {sym:<6} ${data.get('price', 0):>9,.2f}   {abs(pct):.1f}% below this week's high, "
+                                 f"up {data.get('above_48h_low_pct', 0):.1f}% off its 2-day low{mark}")
+                else:
+                    direction = "up" if pct >= 0 else "down"
+                    lines.append(f"    {sym:<6} ${data.get('price', 0):>9,.2f}   {direction} {abs(pct):.1f}% over the last week{mark}")
 
     lines.append("=" * 68)
     return "\n".join(lines)
@@ -268,16 +419,19 @@ ESCALATE_PROFIT_PCT = 8.0      # approaching the +10% target - worth a judgement
 ESCALATE_LOSS_PCT = -15.0      # approaching the -20% stop - worth asking before it trips
 
 
-def _fingerprint(snapshot):
-    """Identity of a shortlist, insensitive to trivial price drift. Two cycles
-    with the same coins at roughly the same prices produce the same string."""
-    parts = []
-    for sym in sorted(snapshot):
-        price = snapshot[sym].get("price") or 0
+def _fingerprint(snapshot, status=None):
+    """Identity of a shortlist AND of what the agent holds, insensitive to
+    trivial price drift. Two cycles with the same coins at roughly the same
+    prices produce the same string. Held coins are included so a 2% move in
+    something the agent owns is a reason to look again - that's when "sell
+    this gain and move the money on" becomes a live question."""
+    def bucket(price):
         # Bucket by a percentage step of the price itself, so a 2% move in BTC
         # (~$1,600) and a 2% move in DOGE (~$0.002) both register as one step.
-        bucket = round(math.log(price) / math.log(1 + SKIP_THRESHOLD_PCT)) if price > 0 else 0
-        parts.append(f"{sym}:{bucket}")
+        return round(math.log(price) / math.log(1 + SKIP_THRESHOLD_PCT)) if price and price > 0 else 0
+    parts = [f"{sym}:{bucket(snapshot[sym].get('price'))}" for sym in sorted(snapshot)]
+    for h in sorted((status or {}).get("holdings") or [], key=lambda h: h["symbol"]):
+        parts.append(f"held:{h['symbol']}:{bucket(h.get('now'))}")
     return "|".join(parts)
 
 
@@ -313,9 +467,15 @@ def _worth_asking(snapshot, status):
     if events:
         return True, "; ".join(events)
 
-    fp = _fingerprint(snapshot)
+    # The controller now drops falling coins before they reach us. An empty
+    # shortlist means nothing is worth buying, and held positions have their
+    # own deterministic exits - there is nothing here for the model to decide.
+    if not snapshot and not status.get("holdings"):
+        return False, "nothing worth buying on the shortlist and nothing held"
+
+    fp = _fingerprint(snapshot, status)
     if fp != _last_context["fingerprint"]:
-        return True, "the shortlist has changed"
+        return True, "the shortlist or something you hold has moved"
 
     if _last_context["action"] != "hold":
         return True, "last cycle ended in a trade, re-checking"
@@ -349,27 +509,56 @@ def run_cycle(status):
     except Exception as e:
         log.warning(f"failed to report decision: {e}")
 
-    _last_context["fingerprint"] = _fingerprint(snapshot)
+    _last_context["fingerprint"] = _fingerprint(snapshot, status)
 
     if decision["action"] == "hold":
         _last_context["action"] = "hold"
         return
 
-    proposal = {
+    proposals = [{
         "agent_name": AGENT_NAME,
         "symbol": decision["symbol"],
         "side": decision["action"],
         "qty": decision["qty"],
         "stop_loss_pct": decision.get("stop_loss_pct"),
         "reasoning": decision["reasoning"],
-    }
-    resp = requests.post(f"{CONTROLLER_URL}/propose", json=proposal, timeout=15)
+    }]
+    # Extra buys ride along on the same decision. Each still goes through the
+    # risk layer independently and can be rejected or resized on its own - this
+    # only saves the model call, it does not pool them into one approval.
+    if decision["action"] == "buy":
+        for extra in (decision.get("additional_buys") or []):
+            if not extra.get("symbol") or not extra.get("qty"):
+                continue
+            proposals.append({
+                "agent_name": AGENT_NAME,
+                "symbol": extra["symbol"],
+                "side": "buy",
+                "qty": extra["qty"],
+                "stop_loss_pct": extra.get("stop_loss_pct"),
+                "reasoning": decision["reasoning"],
+            })
+    if len(proposals) > 1:
+        log.info(f"  Buying {len(proposals)} coins from this one decision: "
+                 f"{', '.join(p['symbol'] for p in proposals)}")
+
+    executed_any = False
+    for proposal in proposals:
+        body = _submit(proposal, status)
+        executed_any = executed_any or body
+    _last_context["action"] = decision["action"] if executed_any else "hold"
+    return
+
+
+def _submit(proposal, status):
+    """Sends one proposal and logs what came back. Returns True only if it
+    actually executed - a rejection is functionally a hold, see below."""
     try:
+        resp = requests.post(f"{CONTROLLER_URL}/propose", json=proposal, timeout=15)
         body = resp.json()
     except Exception:
-        log.info(f"  RESULT: unexpected reply from the controller ({resp.status_code})")
-        _last_context["action"] = "hold"
-        return
+        log.info(f"  RESULT: unexpected reply from the controller for {proposal['symbol']}")
+        return False
 
     # Only a genuinely EXECUTED trade counts as "something changed, worth a
     # re-check next cycle." A rejected or failed proposal is functionally a
@@ -379,32 +568,39 @@ def run_cycle(status):
     # turned one candidate the risk layer kept blocking into a forced call
     # every single cycle for hours: same proposal in, same rejection out, paid
     # for again and again.
+    sym = proposal["symbol"]
     if body.get("executed"):
-        _last_context["action"] = decision["action"]
         order = body.get("order", {})
         filled = order.get("filled_price")
         if filled:
-            log.info(f"  RESULT: Done - bought at ${filled:,.2f} per share.")
+            log.info(f"  RESULT: Done - bought {sym} at ${filled:,.2f} per share.")
         else:
             if status.get("asset_class") == "crypto":
-                log.info("  RESULT: Order placed - waiting for it to fill.")
+                log.info(f"  RESULT: {sym} order placed - waiting for it to fill.")
             else:
-                log.info("  RESULT: Order placed. It will go through when the market next opens.")
+                log.info(f"  RESULT: {sym} order placed. It will go through when the market next opens.")
         note = body.get("sizing_note")
         if note:
             log.info(f"  NOTE:   The safety checks adjusted this - {note}")
-    elif body.get("approved") is False:
-        log.info(f"  RESULT: Blocked by the safety rules - {body.get('reason')}")
-        _last_context["action"] = "hold"
+        return True
+
+    # A rejected or failed proposal is functionally a hold - nothing about the
+    # account moved - and the reason (a deterministic risk-layer rule, or
+    # insufficient funds) won't change in the next 2 minutes either. Treating a
+    # rejection like a trade is what turned one candidate the risk layer kept
+    # blocking into a forced call every single cycle for hours: same proposal
+    # in, same rejection out, paid for again and again.
+    if body.get("approved") is False:
+        log.info(f"  RESULT: {sym} blocked by the safety rules - {body.get('reason')}")
     else:
         err = str(body.get("error", ""))
         if "not fractionable" in err:
-            log.info("  RESULT: Rejected - this stock only sells in whole shares, and the amount worked out to a part-share.")
+            log.info(f"  RESULT: {sym} rejected - only sells in whole shares, and the amount worked out to a part-share.")
         elif "insufficient buying power" in err:
-            log.info("  RESULT: Rejected - not enough spare cash in the account to cover this.")
+            log.info(f"  RESULT: {sym} rejected - not enough spare cash in the account to cover this.")
         else:
-            log.info(f"  RESULT: Order failed - {err}")
-        _last_context["action"] = "hold"
+            log.info(f"  RESULT: {sym} order failed - {err}")
+    return False
 
 
 SESSION_PLAIN_ENGLISH = {
