@@ -197,16 +197,25 @@ def _price(p):
 
 def notify_buy(agent_name, symbol, qty, price, balance_before, balance_after,
                 stop_loss_pct=None, reasoning=None):
+    coin = _coin_name(symbol)
+    name = _esc(agent_name)
     cost = balance_before - balance_after
-    lines = [f"\U0001F7E2 <b>{_esc(agent_name)} bought {_coin_name(symbol)}: ${cost:,.2f}</b>"]
+    pct = (cost / balance_before * 100) if balance_before else 0
+    lines = [
+        f"\U0001F7E2 <b>{name} bought {coin}</b>",
+        "",
+        f"\U0001F4B5 Spent: <b>${cost:,.2f}</b> ({pct:.0f}% of {name}'s cash)",
+        f"\U0001F4C8 Price: {_price(price)} each, for {qty:g} {coin}",
+        f"\U0001F4B0 Cash {name} has left: ${balance_after:,.2f}",
+    ]
     if stop_loss_pct:
         stop = price * (1 - stop_loss_pct / 100)
-        # The stop trails the highest price since buying, so this is only its
-        # starting level - say so, or a later sale above it looks wrong.
-        lines.append(f"Bought at {_price(price)} · auto-sells at {_price(stop)} "
-                     f"({stop_loss_pct:g}% lower, rises if the price does)")
-    else:
-        lines.append(f"Bought at {_price(price)}")
+        # Say what the drop is measured from, and that the stop trails the
+        # highest price since buying - otherwise a later sale above this
+        # starting level looks wrong.
+        lines += ["", f"\U0001F6E1 Safety net: auto-sells at {_price(stop)} "
+                      f"({stop_loss_pct:g}% below the {_price(price)} buy price). "
+                      f"It rises if the price does."]
     _send("\n".join(lines))
 
 
