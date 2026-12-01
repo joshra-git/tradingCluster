@@ -1,3 +1,5 @@
 .venv
 .claude/settings.local.json
 backtester/data_cache/
+__pycache__/
+*.pyc
