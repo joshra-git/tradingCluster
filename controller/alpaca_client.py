@@ -2,6 +2,7 @@
 Thin wrapper around alpaca-py. The Controller is the ONLY thing in this
 system that ever imports this module - agent pods never talk to Alpaca directly.
 """
+import math
 import os
 import logging
 import requests
@@ -287,6 +288,14 @@ def submit_market_order(symbol, side, qty, client_order_id, asset_class="stocks"
     # stocks do not, which is why qty is only forced to a whole number upstream
     # for stocks.
     tif = TimeInForce.GTC if asset_class == "crypto" else TimeInForce.DAY
+    if asset_class == "crypto":
+        # Alpaca takes crypto qty to 6 decimals and rejects a sell for more
+        # than is held. Rounding to NEAREST (as risk.validate_proposal did) or
+        # sending the ledger's 12-decimal qty both asked for 5.563031 LTC
+        # against 5.563030566 held -> "insufficient balance", which would have
+        # failed every exit on that position. Always round DOWN; the ledger
+        # drops the sub-0.0001 crumb left behind (db.apply_fill_to_position).
+        qty = math.floor(float(qty) * 1_000_000) / 1_000_000
     order = MarketOrderRequest(
         symbol=symbol,
         qty=qty,

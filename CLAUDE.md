@@ -678,6 +678,18 @@ trading-$c:latest ...` tags `trading-agentatest` - the build "succeeds",
 `trading-${c}:latest`. Verify a deploy by checking the startup log line
 (`model=...`) or grepping the file inside the image, not by the build output.
 
+**Crypto quantities must be rounded DOWN to 6 decimals.** Alpaca takes crypto
+qty to 6 dp and rejects a sell for more than is held. `validate_proposal()`
+used `round(qty, 6)` and exits sent the ledger's 12-dp qty - both asked for
+5.563031 LTC against 5.563030566 held ("insufficient balance"), so every exit
+on that position would have failed every pass. `risk._floor6()` and
+`submit_market_order()` now floor; the ledger drops the leftover crumb.
+
+**Alpaca's position P/L is not what a sale returns.** Cost basis = fill price
+× coins held, so it omits the buying fee; it prices at the last trade (can be
+stale); and it ignores the selling fee. Proved 1 Dec 2026: screen +$2.97 on
+LTC, actual sale −$0.36. Exits use `app._crypto_exit_price()` for this reason.
+
 **Crypto orders need `TimeInForce.GTC`.** `DAY` is invalid for a 24/7 market.
 
 **Many stocks are not fractionable.** Position sizing must `int()` down for
