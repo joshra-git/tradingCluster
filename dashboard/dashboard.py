@@ -22,10 +22,10 @@ SYMBOL_INFO = {
 # LLM_MODEL). Used only to estimate spend from tokens when real billed figures
 # from the Admin API aren't available. Change these whenever LLM_MODEL changes -
 # otherwise the dashboard keeps pricing new traffic at the old model's rates.
-USD_PER_MTOK_INPUT = 2.00       # claude-sonnet-5
+USD_PER_MTOK_INPUT = 2.00       # claude-sonnet-5-5
 USD_PER_MTOK_OUTPUT = 10.00
-USD_PER_MTOK_CACHE_READ = 0.20   # 0.1x input
-USD_PER_MTOK_CACHE_WRITE = 2.50  # 1.25x input
+USD_PER_MTOK_CACHE_READ = 0.10   # 0.05x input on Sonnet 5.5
+USD_PER_MTOK_CACHE_WRITE = 4.00  # 2x input - agents use the 1-hour cache
 
 # Keep this in sync with daily_call_budget in the tier ConfigMap.
 DAILY_CALL_BUDGET = int(os.environ.get("DAILY_CALL_BUDGET", "1400"))

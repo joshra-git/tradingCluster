@@ -657,6 +657,13 @@ use it.
 **Alpaca screener is stocks-only.** No crypto movers/most-actives endpoint.
 Hence the different crypto path.
 
+**In zsh, `$c:latest` is not `<c>:latest`.** zsh reads `:l` as a
+"lowercase" modifier, so `for c in agent controller; do docker build -t
+trading-$c:latest ...` tags `trading-agentatest` - the build "succeeds",
+`kind load` and the rollout run, and the pods keep the old image. Write
+`trading-${c}:latest`. Verify a deploy by checking the startup log line
+(`model=...`) or grepping the file inside the image, not by the build output.
+
 **Crypto orders need `TimeInForce.GTC`.** `DAY` is invalid for a 24/7 market.
 
 **Many stocks are not fractionable.** Position sizing must `int()` down for
@@ -746,15 +753,37 @@ sizing bug.
 - Trading **crypto only** (`stocks_enabled: false`) from the 25 coins in
   `controller/major_coins.py`. Flip both `stocks_enabled` and
   `crypto_enabled` true for a 50/50 split across agents.
-- Using **Claude Sonnet 5** (`claude-sonnet-5`) — migrated off Sonnet 4.6
-  mid-project (newer generation, cheaper: $2/$10 per Mtok vs $3/$15). Gemini
-  was tried before either and abandoned: its free tier for newer Flash models
-  is **20 requests/day**, not 1500.
-- Agent reasoning is capped at 600 characters via the tool schema's
-  `maxLength` (advisory, not strictly enforced — Claude has gone slightly
-  over) plus a hard instruction in the playbook. This replaced multi-paragraph
-  per-candidate essays that were driving output tokens (and cost) far higher
-  than the "3-4 short sentences" the prompt always asked for.
+- Using **Claude Sonnet 5.5** (`claude-sonnet-5-5`, since 1 Dec 2026) at
+  `effort: medium` (`LLM_EFFORT`). Same $2/$10 per Mtok as Sonnet 5, which it
+  replaced; cache reads are half the price ($0.10). History: Sonnet 4.6
+  ($3/$15) → Sonnet 5 → 5.5. Gemini was tried first and abandoned: its free
+  tier for newer Flash models is **20 requests/day**, not 1500.
+  Sonnet 5.5 differences that shaped `agent.ask_model()`:
+  - **It rejects forced tool use** (`tool_choice` `tool`/`any` → 400). The
+    call uses `auto`, the prompt says "Report your decision by calling the
+    trade_decision tool", and the code retries once if no tool call comes
+    back. `strict: true` on `DECISION_TOOL` keeps the answer schema-valid,
+    which needs `additionalProperties: false` on every object and **no**
+    `maxItems`/`maxLength` (unsupported in strict schemas) — so the 3-extra-buy
+    cap is `MAX_ADDITIONAL_BUYS` in code and the 600-char reasoning limit is
+    in the descriptions + playbook only.
+  - `stop_reason == "refusal"` is checked before reading the reply → hold.
+  - The agent SDK is pinned at `anthropic==0.39.0`, which predates
+    `output_config`, so effort goes via `extra_body`. Upgrading the SDK is
+    fine but test one real call after.
+- **Prompt cache uses the 1-hour TTL** (`"ttl": "1h"` on the system block;
+  tools + playbook ≈ 2.2k tokens, cached per style). Measured on Nov 2026
+  traffic: same-agent calls were ≤5 min apart only 55% of the time but ≤60
+  min 78%, so the default 5-minute cache kept expiring. 1-hour writes cost
+  2x input instead of 1.25x but far fewer of them happen; net ~20% cheaper on
+  the cached part. Pricing constants in `controller/db.py` and
+  `dashboard/dashboard.py` assume 1-hour writes ($4/Mtok). Check
+  `api_usage.cache_read_tokens` after any prompt change — a broken cache
+  fails silently, it just costs more.
+- Agent reasoning is asked to stay under 600 characters (tool description
+  plus a hard instruction in the playbook; not enforced). This replaced
+  multi-paragraph per-candidate essays that were driving output tokens (and
+  cost) far higher than the "3-4 short sentences" the prompt always asked for.
 - `min_capital: 250`, `max_capital: 500`, 2 agents at bootstrap. Bootstrap now
   divides *all* available broker cash evenly across the initial agents
   (`available / n`) rather than seeding each at a fixed `min_capital` and
