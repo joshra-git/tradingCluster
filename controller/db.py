@@ -386,14 +386,14 @@ def get_position(agent_id, symbol):
         return cur.fetchone()
 
 
-# Same Sonnet 5 pricing the dashboard uses for its token-based estimate
+# Same Sonnet 5.5 pricing the dashboard uses for its token-based estimate
 # (dashboard/dashboard.py's USD_PER_MTOK_* constants) - kept here too since
 # the Controller and dashboard are separate containers with no shared module.
 # Update both places if the agents' model ever changes.
 _USD_PER_MTOK_INPUT = 2.00
 _USD_PER_MTOK_OUTPUT = 10.00
-_USD_PER_MTOK_CACHE_READ = 0.20
-_USD_PER_MTOK_CACHE_WRITE = 2.50
+_USD_PER_MTOK_CACHE_READ = 0.10   # Sonnet 5.5: 0.05x input
+_USD_PER_MTOK_CACHE_WRITE = 4.00  # 1-hour cache writes: 2x input
 
 
 def actual_cost_since(hours=168):

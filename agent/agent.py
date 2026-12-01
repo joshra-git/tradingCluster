@@ -37,13 +37,26 @@ log = logging.getLogger("agent")
 AGENT_NAME = os.environ["AGENT_NAME"]
 CONTROLLER_URL = os.environ["CONTROLLER_URL"]
 
-LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5")
+LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")
+# How hard the model thinks before answering. Sonnet 5.5 defaults to "high";
+# one buy/sell/hold call over a short list doesn't need that, and thinking is
+# billed as output tokens.
+LLM_EFFORT = os.environ.get("LLM_EFFORT", "medium")
+# Most extra buys one decision may carry (was the schema's maxItems, which
+# strict tool schemas don't support).
+MAX_ADDITIONAL_BUYS = 3
 
 client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 
 DECISION_TOOL = {
     "name": "trade_decision",
     "description": "Report a trading decision for this cycle.",
+    # Strict: the reply is guaranteed to match this schema. Sonnet 5.5 no longer
+    # allows forcing a tool call, so this is what keeps the answer well-formed.
+    # Strict schemas need additionalProperties: false on every object and don't
+    # support maxItems / maxLength - those limits are stated in the descriptions
+    # and enforced in code instead.
+    "strict": True,
     "input_schema": {
         "type": "object",
         "properties": {
@@ -58,9 +71,8 @@ DECISION_TOOL = {
             # faster at putting idle cash to work.
             "additional_buys": {
                 "type": "array",
-                "maxItems": 3,
                 "description": (
-                    "Optional. Other coins worth buying in the SAME cycle, when more "
+                    "Optional, at most 3. Other coins worth buying in the SAME cycle, when more "
                     "than one candidate is clearly worth owning and there is spare cash. "
                     "Only use this for buys, and only for coins you would each buy on "
                     "their own merits - not to fill space. Leave it out otherwise."
@@ -73,11 +85,11 @@ DECISION_TOOL = {
                         "stop_loss_pct": {"type": "number"},
                     },
                     "required": ["symbol", "qty", "stop_loss_pct"],
+                    "additionalProperties": False,
                 },
             },
             "reasoning": {
                 "type": "string",
-                "maxLength": 600,
                 "description": (
                     "Three or four short sentences of plain English, under 600 characters "
                     "total. Give the decision and the single main reason for it. Do not "
@@ -87,6 +99,7 @@ DECISION_TOOL = {
             },
         },
         "required": ["action", "reasoning"],
+        "additionalProperties": False,
     },
 }
 
@@ -311,20 +324,42 @@ def ask_model(status, market_snapshot):
 Current market snapshot: {json.dumps(market_snapshot)}"""
 
     asset_word = "cryptocurrency" if status.get("asset_class") == "crypto" else "stock"
-    response = client.messages.create(
-        model=LLM_MODEL,
-        # A ceiling, not a reservation - unused headroom costs nothing. Kept well above
-        # the 600-char reasoning budget because hitting the cap truncates the tool call
-        # mid-JSON, which lands in the ledger as a decision with no reasoning at all.
-        max_tokens=2048,
-        system=[{"type": "text", "text": build_playbook(status.get("style", "momentum")),
-                 "cache_control": {"type": "ephemeral"}}],
-        tools=[DECISION_TOOL],
-        tool_choice={"type": "tool", "name": "trade_decision"},
-        messages=[{"role": "user", "content": prompt}],
-    )
+    # Sonnet 5.5 can't be forced to use the tool, so ask in the message and
+    # check the reply; one retry if it answered in plain text instead.
+    prompt += "\n\nReport your decision by calling the trade_decision tool."
+    for attempt in (1, 2):
+        response = client.messages.create(
+            model=LLM_MODEL,
+            # A ceiling, not a reservation - unused headroom costs nothing. The
+            # model's thinking counts against it too, and hitting the cap truncates
+            # the tool call mid-JSON, so leave plenty of room.
+            max_tokens=8000,
+            # 1-hour cache: the playbook (+ tool) is identical on every call, and
+            # an agent's calls are often 5-60 min apart, which the default
+            # 5-minute cache misses. Measured Nov 2026: ~20% cheaper on this part.
+            system=[{"type": "text", "text": build_playbook(status.get("style", "momentum")),
+                     "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            tools=[DECISION_TOOL],
+            tool_choice={"type": "auto"},
+            messages=[{"role": "user", "content": prompt}],
+            # anthropic==0.39 predates output_config, so it rides in extra_body.
+            extra_body={"output_config": {"effort": LLM_EFFORT}},
+        )
+        _report_usage(response.usage)
+
+        if response.stop_reason == "refusal":
+            log.warning(f"model declined to answer (stop_reason=refusal) - holding")
+            return {"action": "hold", "reasoning": "the AI declined to answer this time"}
+        for block in response.content:
+            if block.type == "tool_use":
+                return block.input
+        log.warning(f"no trade_decision call in reply (attempt {attempt}, "
+                    f"stop_reason={response.stop_reason})")
+    return {"action": "hold", "reasoning": "no usable tool call returned"}
+
+
+def _report_usage(u):
     try:
-        u = response.usage
         requests.post(f"{CONTROLLER_URL}/usage", json={
             "agent_name": AGENT_NAME,
             "input_tokens": u.input_tokens,
@@ -334,11 +369,6 @@ Current market snapshot: {json.dumps(market_snapshot)}"""
         }, timeout=10)
     except Exception as e:
         log.warning(f"failed to report token usage: {e}")
-
-    for block in response.content:
-        if block.type == "tool_use":
-            return block.input
-    return {"action": "hold", "reasoning": "no usable tool call returned"}
 
 
 def fetch_market_snapshot():
@@ -527,7 +557,7 @@ def run_cycle(status):
     # risk layer independently and can be rejected or resized on its own - this
     # only saves the model call, it does not pool them into one approval.
     if decision["action"] == "buy":
-        for extra in (decision.get("additional_buys") or []):
+        for extra in (decision.get("additional_buys") or [])[:MAX_ADDITIONAL_BUYS]:
             if not extra.get("symbol") or not extra.get("qty"):
                 continue
             proposals.append({
