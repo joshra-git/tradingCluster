@@ -94,22 +94,27 @@ class Backtest:
             h = self._history(s, d)
             if not h:
                 continue
-            _, close, high, low = h[-1]
             p = self.positions[s]
+            # Like live (app._crypto_exit_price): exits are judged on what a
+            # sale would really return per coin - market price minus costs -
+            # against the cost-inclusive entry. Thresholds come back in that
+            # "net" space; _sell() takes a market price, so divide by (1 - c).
+            c = cfg["cost_per_side_pct"] / 100
+            close, high, low = (x * (1 - c) for x in h[-1][1:4])
             stop, _, _ = risk.compute_stop(p["entry"], p["entry"], p["qty"], p["hwm"],
                                            cfg["stop_pct"], "crypto", cfg)
             tp = risk.take_profit_price(p["entry"], p["qty"], "crypto", cfg)
             if low <= stop:
-                realised += self._sell(d, s, min(stop, high), "stop")
+                realised += self._sell(d, s, min(stop, high) / (1 - c), "stop")
                 continue
             if tp is not None and high >= tp:
-                realised += self._sell(d, s, tp, "take profit")
+                realised += self._sell(d, s, tp / (1 - c), "take profit")
                 continue
             p["hwm"] = max(p["hwm"], high)
             stop, _, locked = risk.compute_stop(p["entry"], close, p["qty"], p["hwm"],
                                                 cfg["stop_pct"], "crypto", cfg)
             if close <= stop:
-                realised += self._sell(d, s, stop, "give-back guard" if locked else "stop")
+                realised += self._sell(d, s, stop / (1 - c), "give-back guard" if locked else "stop")
         return realised
 
     def _held_value(self, d):
@@ -160,7 +165,9 @@ class Backtest:
                     if not ok or qty <= 0 or spend < self.cfg["min_cash_to_act"] or spend > self.cash:
                         continue
                     self.cash -= spend
-                    self.positions[s] = {"qty": qty, "entry": close, "hwm": close, "cost": spend}
+                    # entry is cost per coin INCLUDING the buying cost, as live books it.
+                    self.positions[s] = {"qty": qty, "entry": spend / qty, "hwm": spend / qty,
+                                         "cost": spend}
                     self.trade_log.append({"date": d, "side": "buy", "symbol": s, "qty": qty,
                                            "price": close, "pnl": None, "reason": None})
 

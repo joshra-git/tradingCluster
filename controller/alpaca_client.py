@@ -444,6 +444,26 @@ def broker_position_prices():
     return out
 
 
+def crypto_bid_prices(ledger_symbols):
+    """Ledger-format symbol -> the live bid: what a buyer will pay right now,
+    i.e. what a market sell actually gets (before Alpaca's fee). The position
+    price above is NOT this - it's the last trade, which sat ~1% above the bid
+    on LTC and can stay unchanged for minutes. Exits use the bid so "$10
+    profit" means $10 you'd really get. Returns {} on a failed read; callers
+    fall back per symbol."""
+    if not ledger_symbols:
+        return {}
+    try:
+        quotes = crypto_data_client.get_crypto_latest_quote(
+            CryptoLatestQuoteRequest(symbol_or_symbols=list(ledger_symbols)))
+        # Quote keys are already ledger format ('LTC/USD') - unlike positions.
+        return {s: float(q.bid_price) for s, q in quotes.items()
+                if q.bid_price and float(q.bid_price) > 0}
+    except Exception as e:
+        log.error(f"could not read live crypto bids: {e}")
+        return {}
+
+
 def broker_position_qtys():
     """Ledger-format symbol -> actual qty currently held at the broker. Used
     to true up the ledger when a position was closed (or partially drifted)

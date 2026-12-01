@@ -5,6 +5,16 @@ deterministic on purpose - this is not a place for another LLM call.
 """
 
 
+def sellable_price(bid, fee_pct):
+    """What one coin really turns into if sold now: the live bid minus
+    Alpaca's selling fee. Crypto exits compare THIS against the entry price
+    (which already includes the buying fee - see app.fill_effect), so the
+    $10 take-profit, the give-back guard and the trailing stop all measure
+    money you would actually get back, not the screen price. Shared with the
+    backtester."""
+    return bid * (1 - fee_pct / 100)
+
+
 def compute_stop(entry, price, qty, hwm, stop_loss_pct_override, pos_asset_class, cfg):
     """The actual stop-price math. Used by enforce_exits() (which acts on it),
     the /status snapshot (which only displays it) and the backtester (which

@@ -196,7 +196,7 @@ def _price(p):
 
 
 def notify_buy(agent_name, symbol, qty, price, balance_before, balance_after,
-                stop_loss_pct=None, reasoning=None):
+                stop_loss_pct=None, reasoning=None, fee_pct=0):
     coin = _coin_name(symbol)
     name = _esc(agent_name)
     cost = balance_before - balance_after
@@ -209,12 +209,15 @@ def notify_buy(agent_name, symbol, qty, price, balance_before, balance_after,
         f"\U0001F4B0 Cash {name} has left: ${balance_after:,.2f}",
     ]
     if stop_loss_pct:
-        stop = price * (1 - stop_loss_pct / 100)
-        # Say what the drop is measured from, and that the stop trails the
-        # highest price since buying - otherwise a later sale above this
-        # starting level looks wrong.
-        lines += ["", f"\U0001F6E1 Safety net: auto-sells at {_price(stop)} "
-                      f"({stop_loss_pct:g}% below the {_price(price)} buy price). "
+        # The stop is judged on what the coins would really fetch (live sell
+        # price minus the selling fee) against what was really paid (buying
+        # fee included) - see app._crypto_exit_price. So it fires when selling
+        # would return stop_loss_pct% less than was spent; this is the market
+        # price where that happens.
+        f = fee_pct / 100
+        stop = price * (1 - stop_loss_pct / 100) / (1 - f) ** 2
+        lines += ["", f"\U0001F6E1 Safety net: auto-sells if the price drops to about {_price(stop)}, "
+                      f"where you'd get back {stop_loss_pct:g}% less than the ${cost:,.2f} you paid. "
                       f"It rises if the price does."]
     _send("\n".join(lines))
 
