@@ -206,6 +206,20 @@ agent doubling its own money triggers a spawn.
 All three live in `risk.py` as pure functions (`take_profit_price()`,
 `compute_stop()`), called by `enforce_exits()` every 60s, by the `/status`
 snapshot, and by the backtester - one definition, so the three can't drift.
+
+**All three judge crypto on real money** (since 1 Dec 2026):
+`app._crypto_exit_price()` prices each coin at the live **bid** minus the
+0.25% selling fee (`risk.sellable_price()`), against an entry price that
+already includes the buying fee (`fill_effect()`). That value is also stored
+as `positions.last_price` and the high-water mark, so `/status`, the daily
+summary, competition scoring and the agents' prompts all show what a sale
+would really return. Before this, exits used Alpaca's position price (the
+last trade - ~1% above the bid on LTC, and can sit unchanged for minutes)
+with no selling fee, so a "$10 take-profit" banked about $7-9. A missing
+bid, or one >5% below the screen price, falls back to screen price minus
+the fee. The backtester mirrors it (exits on price × (1 − cost), entry
+cost-inclusive); on clean data it moved the 6-window averages ~+0.5%.
+
 Whichever fires first:
 
 1. **Take-profit** - sell once unrealised profit reaches
