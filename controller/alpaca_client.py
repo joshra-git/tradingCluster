@@ -17,7 +17,7 @@ from alpaca.trading.requests import GetAssetsRequest
 from alpaca.trading.enums import AssetClass, AssetStatus
 from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger("alpaca_client")
 
@@ -250,6 +250,17 @@ def get_order(alpaca_order_id):
     }
 
 
+def cancel_order(alpaca_order_id):
+    """Cancel a still-working order. Used to clear orders that never fill -
+    a market order that hasn't executed in minutes is not going to, and it
+    holds the submitting agent's one-order-in-flight slot hostage until it
+    resolves. Raises if the order already reached a terminal state (e.g. it
+    filled in the gap between our check and this call), which the caller is
+    expected to treat as "leave it, the next sync pass will pick up the fill"
+    rather than as a failure."""
+    trading_client.cancel_order_by_id(alpaca_order_id)
+
+
 _FRACTIONABLE_CACHE = {}
 
 
@@ -328,6 +339,24 @@ def get_crypto_batch_bars(symbols, lookback_days=5):
             bars = bar_set[sym][-lookback_days:]
             if bars:
                 out[sym] = bars
+        except (KeyError, IndexError):
+            continue
+    return out
+
+
+def get_crypto_hourly_bars(symbols, hours=168):
+    """Hourly bars for the last `hours`, oldest first, per symbol."""
+    req = CryptoBarsRequest(
+        symbol_or_symbols=symbols,
+        timeframe=TimeFrame.Hour,
+        start=datetime.now(timezone.utc) - timedelta(hours=hours),
+    )
+    bar_set = crypto_data_client.get_crypto_bars(req)
+    out = {}
+    for sym in symbols:
+        try:
+            if bar_set[sym]:
+                out[sym] = bar_set[sym]
         except (KeyError, IndexError):
             continue
     return out
@@ -418,14 +447,21 @@ def broker_position_prices():
 def broker_position_qtys():
     """Ledger-format symbol -> actual qty currently held at the broker. Used
     to true up the ledger when a position was closed (or partially drifted)
-    outside the Controller - see reconcile_position_qty() in app.py."""
-    out = {}
+    outside the Controller - see _reconcile_position_qty() in app.py.
+
+    Returns None - NOT an empty dict - if the broker could not be read.
+    The distinction is critical and was worth real money: callers treat a
+    symbol's absence from this dict as "the broker holds none of it", so an
+    empty dict on failure means EVERY ledger position looks externally
+    closed at once. That credited hundreds of dollars of cash that did not
+    exist and deleted positions the broker was still holding. An unreadable
+    broker must never be silently indistinguishable from a flat account."""
     try:
-        for p in trading_client.get_all_positions():
-            out[_ledger_symbol(p.symbol)] = float(p.qty)
+        return {_ledger_symbol(p.symbol): float(p.qty)
+                for p in trading_client.get_all_positions()}
     except Exception as e:
         log.error(f"could not read broker positions: {e}")
-    return out
+        return None
 
 
 def price_for(symbol, asset_class):

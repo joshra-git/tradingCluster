@@ -14,10 +14,18 @@ data:
     min_capital: 250
     max_capital: 500
     initial_pod_count: 2
+    # Style for each agent created on a fresh start, in order (agent-001 first).
+    initial_agent_styles: [dip_anytime, dip]
     cull_floor_fraction: 0.2
 
     # --- risk limits ---
-    max_position_pct: 0.25
+    # Owner raised 0.25 -> 0.40 (Oct 2026): $64 buys couldn't realistically
+    # reach the $10 take-profit. Backtest: as good or better, smaller worst drop.
+    # The market brake still halves this when the market is shaky.
+    max_position_pct: 0.40
+    # Owner turned off (Oct 2026) so differently-styled agents can each pick
+    # freely - both agents may now hold the same coin.
+    enforce_diversification: false
     max_daily_loss_pct: 0.10
     pdt_day_trade_limit: 3
 
@@ -33,7 +41,7 @@ data:
     min_price_floor: 5.0
     persistence_min_appearances: 2
     persistence_lookback: 3
-    screen_top_n: 5
+    screen_top_n: 8
     trend_window_days: 5
 
     # --- pacing: stocks follow the US market session ---
@@ -55,4 +63,11 @@ data:
     dip_buy_guardrails_enabled: true
     crypto_max_24h_runup_pct: 10
     crypto_min_pullback_from_high_pct: 1
+    # Dip-style agents: how far below the 7-day high a coin must be. Owner
+    # lowered 5 -> 3 (Oct 2026); backtest: 3% was as good or steadier.
+    dip_min_drop_pct: 3.0
+    # Market brake switched OFF by the owner (30 Nov 2026) - it had read 0/100
+    # for a week, blocking every buy. Meant as temporary: revisit once the
+    # clean-data backtest of brake on/off is in. Stop-losses are unaffected.
+    regime_filter_enabled: false
 

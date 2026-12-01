@@ -28,8 +28,12 @@ def main():
     parser = argparse.ArgumentParser(description="Backtest the deterministic scaffolding against real history.")
     parser.add_argument("--days", type=int, default=365, help="how many days of history to test")
     parser.add_argument("--cash", type=float, default=499.0, help="starting cash")
+    parser.add_argument("--strategy", choices=["momentum", "dip"], default="momentum",
+                         help="momentum = what live does today; dip = buy coins bouncing off a recent low")
     parser.add_argument("--stop-loss-pct", type=float, default=None,
-                         help="override crypto_stop_loss_pct (default: tier config's own default, 12%%)")
+                         help="override the stop-loss (default 7.5%%, the median Claude sets live)")
+    parser.add_argument("--no-costs", action="store_true",
+                         help="charge no trading costs (a what-if - the paper account does charge fees)")
     parser.add_argument("--no-regime-filter", action="store_true",
                          help="disable the market regime brake, to see what it's actually buying you")
     parser.add_argument("--trade-log", action="store_true", help="print every simulated trade")
@@ -45,7 +49,7 @@ def main():
 
     print(f"Fetching/caching {len(symbols)} coins, {start.date()} to {end.date()} "
           f"(cached after the first run)...")
-    price_data = data.fetch_daily_closes(symbols, start, end)
+    price_data = data.fetch_daily_clean(symbols, start, end)
     got = {s: len(rows) for s, rows in price_data.items() if rows}
     missing = [s for s in symbols if not price_data.get(s)]
     print(f"Got data for {len(got)}/{len(symbols)} coins" +
@@ -53,12 +57,14 @@ def main():
 
     cfg_overrides = {}
     if args.stop_loss_pct is not None:
-        cfg_overrides["crypto_stop_loss_pct"] = args.stop_loss_pct
+        cfg_overrides["stop_pct"] = args.stop_loss_pct
     if args.no_regime_filter:
         cfg_overrides["regime_filter_enabled"] = False
+    if args.no_costs:
+        cfg_overrides["cost_per_side_pct"] = 0
 
     test_start = end - timedelta(days=args.days)
-    bt = engine.Backtest(price_data, test_start.date(), end.date(),
+    bt = engine.Backtest(price_data, test_start.date(), end.date(), strategy_name=args.strategy,
                           initial_cash=args.cash, cfg_overrides=cfg_overrides)
     equity_curve, trade_log = bt.run()
 

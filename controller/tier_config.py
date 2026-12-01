@@ -19,6 +19,9 @@ DEFAULTS = {
     "min_capital": 250,
     "max_capital": 500,
     "initial_pod_count": 2,
+    # Style for each agent created at bootstrap, in order (agent-001 first).
+    # Empty or shorter than initial_pod_count = the rest default to momentum.
+    "initial_agent_styles": [],
     "cull_floor_fraction": 0.2,
 
     # --- risk limits ---
@@ -34,20 +37,43 @@ DEFAULTS = {
     "min_cash_to_act": 25.0,              # deployable cash below this = don't call the model
     "cycle_fully_invested_seconds": 3600, # how often a fully invested agent looks anyway
     "order_sync_interval_seconds": 20,    # how often we ask Alpaca what actually filled
+    # A crypto market order fills in seconds or not at all. Past this, cancel it -
+    # an unresolved order holds the agent's one-order-in-flight slot and strands
+    # all of that agent's cash until someone notices.
+    "order_stale_timeout_seconds": 300,
+    # Alpaca's crypto taker fee at the entry volume tier (<$100k/30 days).
+    # Charged on paper AND live - in coins on a buy, in USD on a sell - and
+    # never shown in accrued_fees. See app.fill_effect().
+    "crypto_fee_pct": 0.25,
     "exit_check_interval_seconds": 60,
     "take_profit_pct": 15.0,
     "default_stop_loss_pct": 8.0,
     "crypto_stop_loss_pct": 12.0,      # crypto swings harder, so a wider stop
     "crypto_take_profit_pct": 20.0,
-    # Profit-lock ratchet: the wide 12% trail is fine while a position is only
-    # marginally up (that's normal noise, not worth selling into) but on a small
-    # account a 12% giveback of a real dollar gain feels much bigger than 12%
-    # sounds. Once a position's peak unrealised profit has ever crossed this
-    # many dollars, switch it to the tighter trail below so a real win doesn't
-    # mostly evaporate before the wide stop catches it. Triggers on peak profit,
-    # not current profit, so it doesn't flicker in and out once earned.
+    # Take the win. Sell outright once a crypto position is up this many
+    # DOLLARS. Deliberately a dollar figure, not a percentage: the owner thinks
+    # in dollars ("I'd rather bank $10 than wait for $20") and on ~$130
+    # positions $10 is a ~7-8% move, comfortably clear of the ~0.9-1.1%
+    # round-trip cost of actually trading it. Set to 0 to disable.
+    "crypto_take_profit_usd": 10.0,
+
+    # Profit-giveback guard, for positions that gain real money but stall
+    # before reaching the take-profit above.
+    #
+    # The old version of this tightened the PRICE trail to 4%, which sounds
+    # protective and isn't: 4% of an $89 position is $3.50, so a $1.78 gain
+    # could drain away entirely without ever tripping it. The trail was sized
+    # against the money you PUT IN, not the money you MADE - those are wildly
+    # different numbers on a small account, and that mismatch is why wins kept
+    # evaporating (ARB peaked +$8.64 and fell to -$1.09 untouched).
+    #
+    # So this now measures the profit itself: once peak profit has crossed the
+    # trigger, keep at least this percentage of that peak. Peak $8 with 50% =
+    # sell if profit falls back under $4. Scales with the size of the win
+    # rather than the size of the position. Triggers on PEAK profit, so it
+    # can't flicker off again once earned.
     "crypto_profit_lock_trigger_usd": 5.0,
-    "crypto_profit_lock_stop_pct": 4.0,
+    "crypto_profit_keep_pct": 50.0,
 
     # --- discovery and screening ---
     "discovery_interval_seconds": 900,
@@ -59,10 +85,48 @@ DEFAULTS = {
                             # still just show the same handful of biggest
                             # movers every cycle
     "trend_window_days": 5,
+    # Drop crypto candidates that are DOWN over trend_window_days before Claude
+    # sees them - the momentum playbook rejects every one, so asking costs
+    # money for a guaranteed "hold". Turn off if switching to a dip-buying style.
+    "crypto_require_positive_trend": True,
+
+    # --- daily competition between agents (owner's design, Dec 2026) ---
+    # Each night at crypto_active_end_hour, each agent's total value (cash +
+    # holdings) is compared with the previous night's. The bigger % gain is
+    # king for the next day: it may put up to the king fraction of its capital
+    # into each buy, everyone else the challenger fraction. Before anyone has
+    # won a day, everyone uses max_position_pct as normal. No money moves
+    # between agents - the prize is buying room plus bragging rights.
+    "competition_enabled": True,
+    "competition_king_position_pct": 0.40,
+    "competition_challenger_position_pct": 0.25,
+    # Each further day in a row the king wins adds this much to its per-buy cap
+    # (owner's idea: 40% -> 42% -> 44%...). Capped at max_single_coin_pct, since
+    # a single buy above that would break the per-coin limit anyway.
+    "competition_king_streak_bonus_pct": 0.02,
+    "competition_goal_pct": 2.0,          # shown on the scoreboard and to Claude
+
+    # No agent may hold more than this fraction of its own total capital in a
+    # single coin. Buys are trimmed to fit, or refused if there's no room left.
+    # Owner's call (Dec 2026) after one agent put 85% of its money into BCH.
+    "max_single_coin_pct": 0.50,
+    # Dip-buying agents (strategy style "dip"): a coin qualifies when it is at
+    # least dip_min_drop_pct below its 7-day high AND between dip_bounce_min_pct
+    # and dip_bounce_max_pct above its 48-hour low - fallen, and just starting
+    # to recover. Below the bounce minimum it's still falling; above the maximum
+    # the bounce already happened. Backtested Oct 2026: 3%, 5% and 8% drops all
+    # landed close together, so 5% is kept as the untuned original choice.
+    "dip_min_drop_pct": 5.0,
+    "dip_bounce_min_pct": 1.0,
+    "dip_bounce_max_pct": 4.0,
 
     # --- pacing: stocks follow the US market session ---
     "cycle_hunting_seconds": 90,          # has cash: look hard and often for an entry
-    "cycle_holding_seconds": 3600,        # already holding: occasional check, trailing stop does the work
+    # Was 3600. Lowered for the daily competition (Dec 2026) so an agent reviews
+    # what it holds often enough to sell a good gain and move the money on. The
+    # agent still only pays for a call when something has actually moved (see
+    # _worth_asking() in agent.py), so this is a ceiling on cadence, not a cost.
+    "cycle_holding_seconds": 900,
     "cycle_weekday_seconds": 600,
     "cycle_weekend_seconds": 3600,
 
