@@ -1,309 +1,274 @@
 # Trading desk — how this actually works
 
-This is a Claude-driven trading system that manages its own population of
-"agents," each responsible for a slice of capital. It's built around one core
-idea: **capital that proves itself gets more capital; capital that fails gets
-reclaimed.** Everything below explains the thinking, not the infrastructure.
+This is a Claude-driven crypto trading system that manages its own population
+of "agents," each responsible for a slice of capital. It's built around one
+core idea: **capital that proves itself gets more capital; capital that fails
+gets reclaimed.** Everything below explains the thinking, not the
+infrastructure.
+
+> **Where it stands (Dec 2026):** paper account only. Tested honestly against
+> past prices, none of its buying rules reliably makes money yet, and its
+> safety nets only work while the computer running it is switched on. Read
+> "Honest results so far" and "Paper vs. live" before thinking about real money.
 
 ## The basic loop
 
 Each agent is a single, disposable process with no memory of its own. Every
 cycle, it:
 
-1. Asks the Controller "what's my current balance and status."
-2. Asks the Controller for real market data — current price plus a 5-day
-   trend for each symbol on its watchlist.
-3. Hands that to Claude and asks for one decision: **buy, sell, or hold** —
-   with mandatory reasoning, and a required stop-loss on any buy.
-4. Sends that decision back to the Controller as a *proposal*, not an order.
+1. Asks the Controller "what's my balance, what do I hold, how's the
+   competition going."
+2. Asks the Controller for its shortlist — a handful of coins that pass its
+   buying rule right now (see "Agent styles" below).
+3. Hands that to Claude and asks for a decision: **buy, sell, or hold** — with
+   a required stop-loss on any buy. One decision can buy up to four coins at
+   once, so the agent doesn't pay for a separate Claude call per purchase.
+4. Sends each decision back to the Controller as a *proposal*, not an order.
 
 The agent never talks to the broker directly and never holds real state in
-memory. If it crashes, nothing is lost — a fresh copy just asks the
-Controller the same three questions and picks up where the ledger says it
-left off.
+memory. If it crashes, nothing is lost — a fresh copy asks the Controller the
+same questions and picks up where the ledger says it left off.
+
+## Agent styles: three ways of picking coins
+
+Every agent has a **style** that decides which coins it's shown:
+
+- **Buys dips after a bounce** (`dip`) — coins at least 3% below their
+  highest price of the past week that have *just started coming back*: 1–4%
+  above their lowest price of the last 48 hours. Waits for a sign the fall
+  has stopped.
+- **Buys dips, no waiting** (`dip_anytime`) — the owner's rule: at least 3%
+  below the weekly high and below the 48-hour high, without waiting for a
+  bounce. Catches more of a sharp rebound, gets hurt more when a fall keeps
+  going.
+- **Buys climbers** (`momentum`) — the original approach: coins climbing
+  steadily over the last five days. Sits in cash through any downtrend by
+  design. Nobody uses it at the moment; it tested worst.
+
+Currently agent-001 buys dips without waiting and agent-002 waits for a
+bounce. Claude then judges the shortlist — told to skip coins that fell far
+harder than the rest of the list, since that usually means something specific
+has gone wrong with them.
+
+## The daily competition
+
+The agents compete to grow their **own** money the most each day. At 10pm
+Brisbane time, each agent's total value (cash plus coins) is compared with the
+night before; the bigger % gain is **king** for the next day.
+
+- **The king's prize:** bigger buys. The king can put up to 40% of its money
+  into a single purchase; everyone else is held to 25%. Every extra day in a
+  row the king wins adds 2 more points — 42%, 44%… — up to 50%. One losing day
+  drops it back to 25%. No money ever moves between agents.
+- **Bragging rights:** a 👑 next to its name on Telegram, and a nightly
+  scoreboard with each agent's day, who hit the goal, streaks and total wins.
+- **The agents know the score.** Every time an agent asks Claude, it's told
+  who's king, how both agents are doing today, and the owner's goal of +2% a
+  day — with a reminder that every safety rule still applies and a big loss
+  costs the crown. (2% every day would multiply money about 1,400 times in a
+  year; it's a stretch goal, not something any tested rule comes near.)
+- **Selling to move on.** Agents now look again whenever something they own
+  moves 2%, and are told that banking a $5 gain and moving the money to a
+  better pick is a good play — while remembering each swap costs about 0.5% in
+  fees.
 
 ## The Controller is the only thing that can say yes
 
 Every proposal passes through a fixed set of deterministic checks before
 anything is actually sent to Alpaca:
 
-- **Mandatory stop-loss** on every buy — no exceptions.
-- **One agent per symbol** — if another agent already holds a name, this one
-  has to find something else, so an identical shortlist can't make two agents
-  quietly double up on the same bet.
-- **Max position size** as a fraction of that agent's own balance, so one bad
-  call can't wipe out a disproportionate share of its capital. Stocks round
-  down to whole shares; crypto is allowed fractional sizing.
-- **Daily loss circuit breaker** — an agent that's down more than a set % on
-  the day stops trading until tomorrow.
-- **Account-wide PDT awareness** — the pattern-day-trader rule applies to the
-  whole Alpaca account, not per-agent, so this check looks at all agents'
-  combined activity, not just one. It doesn't apply to crypto at all — there's
-  no day-trade rule for it.
-- **Crypto dip-buy guardrail** — crypto-only: won't buy something already up
-  more than a configured % in the last 24 hours unless it's pulled back at
-  least a little from that high. The point is entering on a pullback, not at
-  the peak. Pre-filtered out of the shortlist too, before Claude even sees
-  it — see "Trading only when it's worth paying for" below for why.
-- **Cost-vs-profit circuit breaker, live accounts only** — if trailing 7-day
-  Claude spend has run ahead of trailing 7-day *realised* profit, new
-  positions are blocked until that turns around. Paper is explicitly exempt;
-  testing at a net cost while tuning the balance is fine. Nothing already
-  held is ever touched by this.
+- **Mandatory stop-loss** on every buy, and it has to be sensible: between 1%
+  and 25% (a slip like "0.07" instead of "7" gets rejected rather than selling
+  on the next price tick).
+- **Biggest single buy** — 40% of the agent's total money normally; 25% for
+  whoever isn't king once the competition has crowned someone. Halved again by
+  the market brake when it's on and the market is shaky.
+- **No more than half an agent's money in any one coin**, however many times
+  it adds to it.
+- **Never spend money that's already committed.** Several buys can be in
+  flight at once, but cash promised to an order that hasn't filled yet is
+  subtracted first — that's what once stopped an agent spending its money
+  three times over.
+- **Daily loss limit** — an agent that's down more than 10% on the day stops
+  buying until tomorrow.
+- **Spike guardrail** — won't buy a coin that's jumped more than 10% in 24
+  hours until it has dipped back at least a little.
+- **Cost-vs-profit breaker, live accounts only** — if Claude's bill over the
+  last week is bigger than the realised trading profit, new buys are blocked
+  until that turns around. Paper is exempt on purpose.
+- *One agent per coin* used to be a rule too; it's switched off so each agent
+  in the competition picks freely.
 
 Claude decides *what* to do. This layer decides *whether it's allowed to*.
-That split is deliberate — an LLM should never be the last line of defense
+That split is deliberate — an AI should never be the last line of defence
 between an idea and real money.
 
 ## Capital scaling: agents reproduce on success, die on failure
 
-This is the part that makes the system self-managing rather than something
-you have to babysit:
-
 - Every agent has a **floor** (`min_capital`) and a **ceiling**
-  (`max_capital`). It starts at the floor.
-- **Cross the ceiling** (balance doubles) → the Controller spawns a sibling
-  agent, seeded at the floor, funded by debiting the parent. The parent keeps
-  running with what's left. A strategy that's working gets to compound *and*
-  multiply.
-- **Drop near zero** (below a floor fraction) → the agent gets culled. Its
-  remaining balance returns to an unallocated pool rather than vanishing.
-- **New capital** (you injecting cash, or leftover pool money) only gets
-  deployed toward agents that are actually showing a positive trend — it
-  doesn't get thrown at something that's currently losing just because it
-  exists.
+  (`max_capital`).
+- **Cross the ceiling** → the Controller spawns a sibling agent funded from
+  the parent. A strategy that's working gets to compound *and* multiply.
+- **Drop near zero** → the agent gets culled; what's left returns to a pool.
+- **Pool money** only goes to agents that aren't currently losing.
 
-This is the one piece of logic explicitly kept fixed by request — the risk
-rules above it can change, but this scaling mechanism is the backbone.
+This is the one piece of logic explicitly kept fixed by request — the rules
+around it change, the scaling mechanism is the backbone.
 
-## Exits: a trailing stop, not a fixed take-profit
+## When it sells
 
-Selling used to be a straight two-sided rule: stop-loss below entry, fixed
-take-profit above it. The take-profit side capped every winner at the same
-percentage regardless of whether it had further to run, so it's been replaced
-by a **trailing stop**: the stop is measured down from the highest price seen
-since entry, not from the entry price itself. A position that keeps climbing
-drags its stop up behind it and is never force-sold for "winning too much" —
-it only exits once the move actually turns over by the stop distance from its
-peak. Crypto uses a wider stop distance than stocks (it swings harder), but
-the same trailing mechanism, not a separate fixed target.
+Selling is automatic and needs no AI, checked every 60 seconds against live
+prices. Whichever of these fires first:
 
-This check runs every 60 seconds in the Controller against live prices,
-independent of any agent's own cycle or any model call — a stop-loss that
-depends on an API call succeeding isn't really a stop-loss. Claude can still
-choose to sell earlier for its own reasons; this is just the backstop that
-always fires regardless.
+1. **Take-profit: up $10.** The position is sold as soon as it's $10 in
+   profit. Smaller targets were tested and did worse: they win often, but
+   each win is only a dollar or three after fees while each loss is about $10.
+2. **Profit protection: keep at least half.** Once a position has been $5+ in
+   profit, it won't be allowed to hand back more than half of its best gain.
+   A coin that reached +$8 is sold if it slips back under +$4.
+3. **Safety net (trailing stop).** Each buy comes with a stop Claude chooses
+   (typically about 7.5%), measured down from the *highest* price since
+   buying — so the sell point rises as the price does.
 
-**Crypto also has a profit-lock ratchet on top of the trailing stop.** A wide
-stop is fine while a position is only marginally up — that's normal noise —
-but on a small account, giving back a wide percentage of an already-real
-dollar gain can wipe most of it out before the stop ever fires. Once a
-position's peak unrealised profit crosses `crypto_profit_lock_trigger_usd`
-(default $5), it switches to a much tighter trailing distance
-(`crypto_profit_lock_stop_pct`, default 4%) for the rest of its life, so a
-real win gets protected instead of given back to the same wide band that
-tolerated the climb. It's a ratchet, not a flat take-profit — small
-positions still get room to breathe, real gains get locked in hard.
+Claude can still choose to sell earlier for its own reasons.
 
-## The market regime brake
+**These only run while the computer is on.** Nothing is held at Alpaca's end.
+In Oct–Nov 2026 the host was off for 28 days while the market fell; positions
+with 6–11% safety nets were sold 27–50% down when it came back. See "Paper vs.
+live."
 
-A momentum strategy buys things going up. In a broad downtrend most things go
-down, so it either finds nothing or buys weak bounces that fail.
+## The market brake (currently off)
 
-Every hour the Controller scores the whole market out of 100 — is Bitcoin (or
-the S&P) above its long-term average, is that average rising, how many other
-coins are participating, which way has it moved recently. Four components,
-25 points each.
+Every hour the Controller scores the crypto market out of 100: is Bitcoin
+above its long-term and medium-term averages, is it rising over the last 20
+days, and how many of our coins are above their own average.
 
-- **70 or above** — normal trading
-- **40 to 69** — half-sized positions
+- **70 or above** — normal buying
+- **40 to 69** — half-sized buys
 - **Below 40** — no new buys at all
 
-It only ever blocks *new* purchases. Anything already held stays, and its
-stop-loss keeps running. If the scoring itself fails, it assumes normal
-conditions rather than halting — a brake that jams on whenever a data fetch
-hiccups is worse than no brake.
+It only ever blocks *new* purchases; nothing held is touched.
 
-This costs nothing to run: it is arithmetic on price data already being
-fetched, with no AI involved.
-
-Worth being honest about what it does: it should mean **fewer bad weeks**, not
-more good ones. Trend filters cut losses in poor conditions and cost you some
-upside by lagging recoveries. It has not been backtested.
+**The owner switched it off on 30 Nov 2026** after a week at 0/100 with Claude
+wanting to buy every hour. A test on cleaned price data the same day says it
+matters a lot for these dip-buying rules: with it on they lost about a third
+as much, and in the most recent two months the brake-off versions roughly
+halved their money. It's meant to be revisited.
 
 ## Trading only when it's worth paying for
 
-Claude API calls cost real money per call, so the system doesn't think at a
-constant rate around the clock, and stocks and crypto are paced differently
-because "market hours" doesn't mean anything for crypto.
+Claude calls cost money, so the system avoids paying for answers it already
+knows:
 
-**Stocks** follow the NYSE session: a check every 90 seconds while the market
-is open, once every 10 minutes pre-market/after-hours/weekday-closed, and
-once an hour on weekends.
-
-**Crypto never closes, and — as of this pass — no longer paces to the owner's
-waking hours either.** It used to slow to once every 30 minutes overnight,
-specifically so trading happened while someone was awake to watch it. That
-reasoning got weaker once push notifications (below) made "seeing it happen"
-available any time, and the owner explicitly chose round-the-clock pacing
-over keeping the quiet-hours gate, knowing it costs more to run. The
-cost-vs-profit breaker above exists to guard the other side of that trade.
-
-On top of that base pacing:
-
-- **Hunting vs. holding.** An agent with cash to deploy checks often — a good
-  entry is time-sensitive. An agent that's already fully invested has nothing
-  to decide (the trailing stop handles exits without any model call), so it
-  slows down to an occasional check-in whose only purpose is letting Claude
-  bail out early for a judgement reason.
-- **A cheap pre-filter runs before every paid call.** Even on a hunting
-  cycle, the agent asks in plain Python first: did a held position cross a
-  profit/loss threshold worth a judgement call, has the shortlist actually
-  moved, or did the *previous* cycle genuinely execute a trade? A proposal
-  that got *rejected* used to count the same as one that executed, which
-  meant a candidate the risk layer kept blocking (already up too much in
-  24h, say) would force a fresh paid call every single cycle to ask the same
-  question and get the same answer — one incident burned roughly two-thirds
-  of a day's calls this way before being caught. Fixed by only counting an
-  actually-executed trade as "something changed." The same rejection reason
-  is now also pre-filtered out of the shortlist itself, so Claude never sees
-  a candidate that's guaranteed to be turned down.
-- **A daily call budget** across all agents acts as a hard circuit breaker —
-  originally sized around a free-tier limit, it's now kept specifically so a
-  crash-looping agent can't run up a real bill overnight.
-- **The cost-vs-profit breaker** (see above) is the newest and most direct
-  lever: on a live account specifically, it stops opening new positions the
-  moment trailing spend outruns trailing realised profit, rather than
-  trusting call-count pacing alone to keep the two in a sane relationship.
+- **Agents check every 2 minutes when they have cash to spend**, and every 15
+  minutes when they don't — but only *call Claude* if something actually
+  changed: the shortlist moved, something they own moved 2%, or they just
+  traded.
+- **Nothing to decide, no call.** If buying is blocked and the agent holds
+  nothing, it doesn't ask Claude at all.
+- **Coins that would be rejected are filtered out first** — e.g. a coin that
+  just spiked, or one whose orders keep failing to fill on Alpaca — so Claude
+  never pays to consider them.
+- **A daily call budget** across all agents stops a crash-looping agent from
+  running up a bill overnight.
 
 ## What gets remembered
 
-Nothing is inferred after the fact — every meaningful event is written down
-as it happens:
-
-- **Every trade proposal** — including the ones that got rejected, and why —
-  with Claude's full stated reasoning attached. This is the audit trail: you
-  can always answer "why did it do that" months later.
-- **A running position per agent per symbol** — current quantity and average
-  entry price, updated on every fill, so "what do we currently hold" is a
-  direct read, not something recalculated from scratch each time.
-- **Every dollar that moves** between agents (spawns, culls, manual
-  injections) — so the capital's history is traceable, not just its current
-  number.
-- **Actual token usage per call**, used to estimate spend by default. Where
-  available, **real billed USD spend** is pulled directly from Anthropic's
-  Usage & Cost Admin API every 6 hours instead — this needs an admin-level API
-  key and an organisation account, so it's an upgrade over the token estimate,
-  not a replacement requirement. The dashboard converts that USD figure to AUD
-  using a daily-fetched exchange rate, and clearly marks the number as
-  estimated or a stale fallback rate whenever it can't get a live one — a
-  guessed number is never presented as if it were real.
+Every meaningful event is written down as it happens: every proposal (with
+Claude's reasoning, including rejections), every holding, every dollar moved
+between agents, every competition round, and the actual tokens used per
+Claude call (or real billed spend from Anthropic, if an admin key is set).
+Claude's reasoning is kept here rather than in Telegram, which only gets the
+key facts.
 
 ## What it's watching
 
-**For crypto:** a fixed, hand-maintained list (currently around thirty coins)
-rather than a live ranking, because Alpaca doesn't expose market-cap data and
-its "movers" screener returns whatever spiked hardest today — which is how
-memecoins kept reaching the shortlist. On top of the list itself, a **dip-buy
-guardrail** blocks buying something that's already up sharply in the last 24
-hours unless it's pulled back at least a little from that high — entering on
-a pullback, not at the peak.
+A fixed list of **25 established coins** in `controller/major_coins.py` —
+BTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX, DOT, LTC, BCH, UNI, AAVE, SHIB, CRV,
+GRT, ARB, FIL, XTZ, POL, SKY, BAT, LDO, SUSHI, YFI. No meme coins: Alpaca's
+"movers" list is skipped because it surfaces whatever spiked hardest today.
+Coins whose orders repeatedly fail to fill (Alpaca quotes some coins it won't
+actually trade) are dropped from the shortlist automatically.
 
-**For stocks:** around eighty large, liquid companies (Apple, JPMorgan,
-Costco…) plus broad index funds like SPY and VOO, filtered to skip anything
-already up more than 25% in the lookback window or averaging more than an 8%
-daily high/low swing — too late, or too choppy to hold a stop through.
-
-Either way the principle is the same: buying things that have already spiked
-means buying from people sitting on profits who are looking to take them.
+Stock support still exists in the code (around 80 large companies plus index
+funds) but is switched off.
 
 ## The dashboard
 
-A read-only view with no trading credentials of its own — it only ever reads
-the same ledger the Controller writes to. Shows: live Brisbane and New York
-clocks (so you can see trading windows at a glance, not just guess), current
-market session, every agent's balance and tier, and a live feed of trades
-with full reasoning attached.
+A read-only view with no trading credentials — it only reads the ledger. Live
+Brisbane and New York clocks, every agent's balance, and a feed of trades with
+full reasoning.
 
-## Push notifications, so you don't have to keep checking
+## Telegram: key facts only
 
-An optional Telegram bot (no cost, your own bot token) sends a plain-English
-message the moment money actually moves — a buy with the cost and the
-stop-loss price, a sell with the $/% gain or loss and why it happened, in the
-same no-jargon voice as everything else the system explains. A once-daily
-digest covers the last 24 hours; sending `/status` any time gets a live
-snapshot back instead — everything currently held, its return right now, and
-total performance since the system was last reset — without waiting for the
-scheduled digest or opening the dashboard. It only ever replies to the one
-chat you configured; a stray message from anyone else who found the bot is
-silently ignored.
+An optional Telegram bot sends short messages when money moves:
+
+> 🟢 **agent-001 bought BCH: $96.70**
+> Bought at $273.90 · auto-sells at $253.36 (7.5% lower, rises if the price does)
+
+> 💰 **agent-001 sold SOL: +$10.45 (+7.3%)**
+> got $152.90 · held 26 hours · hit its profit target
+
+Plus a nightly update, the competition scoreboard, and `/status` any time for
+a live snapshot (total, each agent, each coin's profit and how far it has to
+go to the $10 target). It only replies to the one chat you configured.
 
 ## Paper vs. live
 
 The Controller reads a single `ALPACA_PAPER` flag to decide which Alpaca
-endpoint it talks to. Right now the cluster runs one environment at a time —
-currently **paper** (Alpaca's simulated account against real market prices) —
-rather than two independently deployed copies. Switching to live means real
-money, real broker credentials, and real stakes on the same risk logic; there
-is no separate live manifest set yet, so doing that today means changing the
-flag and secrets on the one deployment that exists, deliberately, not
-something to do by accident.
+endpoint it talks to; it's currently **paper**. Two things worth knowing:
 
-## The backtester
+- **The paper account charges Alpaca's real 0.25% crypto fee** — as fewer
+  coins on a buy and less cash on a sale — even though the account's "fees"
+  figure always shows $0. So paper results already include trading costs.
+- **Not ready for real money.** Before going live: the safety nets need to
+  survive the computer being off (Alpaca can hold stop orders on its side, or
+  the system can run on an always-on machine), and some rule needs to show it
+  can actually make money when tested honestly.
 
-A standalone replay of the deterministic half of this system — momentum
-ranking, the market regime brake, position sizing, exits — against real
-historical Alpaca price data. Lives in `backtester/`, runs entirely outside
-Kubernetes (no cluster, no Postgres, no broker credentials), and reuses the
-exact same ranking and regime-scoring functions the live Controller calls, so
-a backtest result can't quietly measure different logic than what's actually
-running.
+## The backtester: honest results so far
 
-It deliberately does **not** replay Claude's own judgement — that would cost
-real API money per historical run and wouldn't even give a repeatable answer.
-It stands in a simple, dumb rule instead, purely to test whether the
-mechanical rules underneath Claude have any edge on their own. Already
-useful for exactly what it's for: a stop-loss distance that looked like a
-clear win on one 60-day window turned out to be one lucky window carrying the
-average once tested across four; the market regime brake, by contrast, won
-in every one of those four windows.
+`backtester/` replays the rule-based half of the system — the buying rules,
+the market brake, position sizes, every exit rule, and trading costs —
+against a year of real Alpaca prices, without calling Claude. It reuses the
+exact functions the live system runs, and tests every idea across six
+separate 60-day stretches, because one stretch on its own has fooled this
+project before.
 
-Known limits, not hidden: no fees or slippage modeled yet (the most common
-reason a backtest looks better than live trading ever will), and the trailing
-stop is approximated from daily highs/lows rather than a true 60-second
-replay.
+In Nov 2026 it turned out Alpaca's daily price history contains fake spikes on
+quieter coins (YFI showed daily highs 30–50% above where it actually traded),
+which made **every earlier result look far better than it was.** The
+backtester now rebuilds prices from hourly data. On the cleaned data:
+
+| Rule (live settings, fees included) | Avg per 2 months | Periods it made money |
+|---|---|---|
+| Dips, no waiting (agent-001) | −8.7% | 0 of 6 |
+| Dips after a bounce (agent-002) | −3.8% | 1 of 6 |
+| Just holding Bitcoin | −4.6% | — |
+
+Small take-profits ($3, $5) did worse than $10; the market brake helped in 11
+of 12 comparisons. It can't tell you whether Claude's judgement adds anything
+on top — that's what the live competition is for.
 
 ## Open ideas, discussed but not yet built
 
 Roughly in priority order:
 
+- **Safety nets that survive the computer being off** — stop orders held at
+  Alpaca, or an always-on host. The most important gap.
 - **No self-healing for missing agent pods.** If an agent's Kubernetes
-  Deployment gets deleted, the ledger still lists it as active but nothing
-  recreates the pod — this has caused real confusion more than once.
-- **Correlation-aware position limits** — SPY and QQQ move together most of
-  the time. Right now each agent's risk check only looks at its own
-  position; nothing stops two agents from both going long the same direction
-  at once, which doubles real exposure without either agent "knowing" it.
-- **Position sizing tied to stop-loss distance**, instead of a flat % of
-  balance — sizing down automatically when Claude sets a wide/cautious stop,
-  rather than treating a 1%-stop trade and a 10%-stop trade the same way.
-- **No awareness of US market holidays** — the market-hours check knows
-  weekday/weekend and clock time, but would treat a holiday like Thanksgiving
-  as a normal trading day.
-- **No cleanup on growing tables** — `decisions`, `market_scans`, and
-  `equity_snapshots` grow forever with no pruning currently wired in.
-- **Real market data is still limited to price + a short trend window** — no
-  volume, no news/sentiment, no broader technical indicators. Claude has
-  repeatedly and correctly said it wants more signal than this before
-  committing capital confidently.
-- **A third of the crypto watchlist isn't actually tradable on Alpaca** — 10
-  of the 30 coins in `major_coins.py` return no data at all when the
-  backtester tries to fetch their history. Harmless for live trading (already
-  filtered out before anything is proposed), just dead weight worth pruning.
-- **A weekly spending ceiling was named but never wired up.**
-  `weekly_cost_target_aud` sits in config unused — a fixed absolute cap,
-  distinct from the cost-vs-profit breaker above (which is relative to actual
-  performance, not a flat number). Discussed, deliberately deferred.
+  Deployment is deleted, nothing recreates it.
+- **A known glitch in profit protection:** once, a position was sold "to
+  protect a gain" it never actually made (the peak price used didn't match
+  real trading). Also, adding to a position judges the whole thing against a
+  peak from before the extra coins were bought.
+- **Correlation-aware limits** — most coins move with Bitcoin, so two agents
+  in different coins are often one bet.
+- **Limit orders instead of market orders** — Alpaca's maker fee is lower and
+  you don't pay the buy/sell price gap.
+- **No cleanup on growing tables** (`decisions`, `equity_snapshots`).
+- **A weekly Claude spending ceiling** (`weekly_cost_target_aud`) is in the
+  config but not wired up — deliberately deferred.
 
 # Technical architecture
 
@@ -313,9 +278,9 @@ it runs on, for reference.
 ## Cluster
 
 A local Kubernetes cluster (`kind`), one namespace (`trading`) holding every
-component below. Paper and live are two separately-run copies of the same
-manifests — same code, different `ConfigMap` values, different `Secret`
-credentials, distinguished by an `ALPACA_PAPER` flag on the Controller.
+component below. It runs one environment at a time — currently paper —
+chosen by the `ALPACA_PAPER` flag on the Controller and whichever Alpaca keys
+are in the `Secret`.
 
 ## Components
 
@@ -381,6 +346,12 @@ create/alter statements run every time it boots:
 | `api_costs` | real billed USD per day, from the Admin API |
 | `fx_rates` | USD→AUD rate, flagged live or fallback |
 | `equity_snapshots` | per-agent value over time, for the detail-page chart |
+| `competition_baseline` | each agent's value at the start of the current competition round |
+| `competition_days` | every finished round: each agent's start/end value, %, and who won |
+| `telegram_state` | the last Telegram message handled, so a restart doesn't drop or repeat `/status` |
+
+Prices and quantities are stored to 12 decimal places, so very cheap coins
+(SHIB is about $0.00001) don't round down to a zero buy price.
 
 ## Images
 
@@ -629,28 +600,39 @@ Then visit **http://localhost:8091** in your browser.
 
 ---
 
-## 8. Capital settings
+## 8. Capital and trading settings
 
-The system splits your account across agents. These live in
-`k8s/02-configmap-tiers.yaml`:
+Everything lives in `k8s/02-configmap-tiers.yaml` (code defaults are in
+`controller/tier_config.py`; anything in the ConfigMap overrides them). The
+ones you're most likely to touch:
 
 ```yaml
-min_capital: 250        # what each agent starts with
-max_capital: 500        # agent doubles its money -> spawns a sibling
-initial_pod_count: 2    # how many agents to create at startup
+min_capital: 250              # an agent's floor (bootstrap needs min_capital x initial_pod_count in cash)
+max_capital: 500              # an agent crossing this spawns a sibling
+initial_pod_count: 2          # agents created on a fresh start...
+initial_agent_styles: [dip_anytime, dip]   # ...and their styles, in order
+max_position_pct: 0.40        # biggest single buy, as a share of the agent's money
+dip_min_drop_pct: 3.0         # how far below its weekly high a coin must be
+enforce_diversification: false  # true = two agents can't hold the same coin
+regime_filter_enabled: false  # the market brake (see "The market brake")
 ```
 
-`min_capital × initial_pod_count` must be **less than or equal to** your
-account's cash, or bootstrap refuses to seed anything rather than
-half-creating agents.
+Competition settings (`competition_king_position_pct` 0.40,
+`competition_challenger_position_pct` 0.25, `competition_king_streak_bonus_pct`
+0.02, `competition_goal_pct` 2.0), the per-coin limit (`max_single_coin_pct`
+0.50) and the $10 take-profit (`crypto_take_profit_usd`) use the code
+defaults unless you add them to the ConfigMap.
 
-To change these on a running cluster:
+To change a setting on a running cluster:
 
 ```bash
 kubectl -n trading get configmap trading-tier-config -o jsonpath='{.data.config\.yaml}' > /tmp/cfg.yaml
 nano /tmp/cfg.yaml
 kubectl -n trading create configmap trading-tier-config --from-file=config.yaml=/tmp/cfg.yaml --dry-run=client -o yaml | kubectl apply -f -
 ```
+
+Then make the same change in `k8s/02-configmap-tiers.yaml`, or the next full
+redeploy (`./run-all.sh`) will quietly put the old value back.
 
 **Important:** changes take up to 60 seconds to reach the running pods. Verify
 before assuming it didn't work:
@@ -666,23 +648,23 @@ values — a genuinely confusing failure mode.
 
 ## 9. Starting over
 
-To wipe the ledger and reseed from scratch:
+**With a new Alpaca paper account** (new keys), run from the project folder:
 
 ```bash
-kubectl -n trading delete deployment -l app=trading-agent --ignore-not-found
-kubectl -n trading exec deploy/controller -- python3 -c "
-import db
-with db.get_conn() as conn:
-    cur = conn.cursor()
-    cur.execute('TRUNCATE agents, trades, capital_events, positions, decisions, market_scans, api_usage, equity_snapshots, shortlist_cache RESTART IDENTITY CASCADE')
-    cur.execute('UPDATE unallocated_pool SET balance = 0')
-print('cleared')
-"
-kubectl -n trading rollout restart deployment/controller
+./reset-cluster.sh
 ```
 
-**This does not sell anything.** It only clears our bookkeeping. If the account
-holds positions, they stay open with nothing tracking them. Close them first:
+It asks for the new key and secret (typing is hidden), checks them with Alpaca
+and confirms the account has enough cash *before* changing anything, then
+stops everything, saves the keys, clears the old account's records (agents,
+trades, holdings, competition scores, value history), and starts back up with
+fresh agents in their configured styles. It never touches your settings, and
+it keeps the Claude spend history and the Telegram connection. Don't use the
+older `reset-to-500.sh` — it overwrites your settings with a stale copy.
+
+**Same account, just a clean ledger:** close any open positions first —
+clearing the ledger doesn't sell anything, and untracked positions keep
+using your cash:
 
 ```bash
 kubectl -n trading exec deploy/controller -- python3 -c "
@@ -690,6 +672,19 @@ import alpaca_client
 for r in alpaca_client.trading_client.close_all_positions(cancel_orders=True):
     print(r.symbol, r.status)
 "
+```
+
+Then clear the ledger and restart:
+
+```bash
+kubectl -n trading scale deployment/controller --replicas=0
+kubectl -n trading delete deployment -l app=trading-agent --ignore-not-found
+kubectl -n trading exec postgres-0 -- psql -U trading -d trading -c "
+  TRUNCATE agents, trades, capital_events, positions, decisions, market_scans,
+           equity_snapshots, competition_baseline, competition_days, shortlist_cache
+           RESTART IDENTITY CASCADE;
+  UPDATE unallocated_pool SET balance = 0;"
+kubectl -n trading scale deployment/controller --replicas=1
 ```
 
 ---
