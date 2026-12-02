@@ -107,6 +107,14 @@ default `momentum`). Three exist:
   7-day high and below the 48-hour high, **no wait for a bounce**
   (`rank_by_dip(..., require_bounce=False)`). More upside in sharp rebounds,
   worse when a fall keeps going.
+  **Its prompt makes buying the default** (`agent.STANCE["dip_anytime"]`,
+  owner's request 2 Dec 2026): the shared "size conservatively / holding is
+  often correct / cash is always better" wording made it hold cycle after
+  cycle with $477 idle, reasoning "near its low, the slide may not be over" -
+  waiting for the very bounce this style skips. Now: use the full buy limit,
+  hold only when every candidate shows a named red flag. First decision after
+  the change bought LINK + AVAX. Other styles' prompts are byte-identical
+  (`_DEFAULT_STANCE`). Every risk rail is unchanged.
 
 Clean-data backtest of the live config (Dec 2026, brake on, fees): dip
 −3.8% avg per 60 days (1 of 6 windows positive), dip_anytime −8.7% (0 of 6),

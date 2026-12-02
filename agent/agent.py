@@ -110,14 +110,10 @@ say which. The judgement is the same either way; only the wording changes (share
 vs coins/units).
 
 {style_section}POSITION SIZING AND RISK
-Size positions conservatively relative to the capital you are told you have available.
-A stop-loss is mandatory on every buy, no exceptions. {stop_guidance} A deterministic risk layer downstream will independently check your position size
+{sizing_line}A stop-loss is mandatory on every buy, no exceptions. {stop_guidance} A deterministic risk layer downstream will independently check your position size
 and stop-loss before anything reaches the broker.
 
-HOLDING IS A REAL DECISION, NOT A DEFAULT FAILURE
-You do not need to act every cycle. Holding is often correct when no candidate presents a
-genuinely clean setup. Do not force a trade just to appear productive.
-
+{hold_section}
 SWING TRADING, NOT DAY TRADING
 This system holds positions for days, not minutes. A candidate that looks attractive this
 cycle should still look attractive tomorrow if the thesis is sound.
@@ -150,8 +146,7 @@ include a stop_loss_pct.
 If you have spare cash and MORE THAN ONE candidate is genuinely worth owning, buy
 them in the same decision: put the best one in action/symbol/qty and the others in
 additional_buys. Each one still has to stand on its own merits - never pad the list
-to use up cash, and if only one is worth buying then buy only that one. Holding cash
-is always better than buying something you do not believe in."""
+to use up cash, and if only one is worth buying then buy only that one. {cash_line}"""
 
 # The part of the playbook that depends on HOW an agent picks coins. Everything
 # else (sizing, plain English, holding is fine, output format) is shared. Each
@@ -228,8 +223,8 @@ breaking. The bet is that it swings back toward its recent highs.
 RED FLAGS THAT SHOULD WEIGH AGAINST A BUY
 - A fall far bigger than the rest of the list (say 25% or more in a week while most others
   are down 5-10%). That usually means something has gone wrong with that particular coin.
-- A fall that is speeding up sharply in the last day or two, each drop bigger than the one
-  before - better to let it calm down first.
+- A fall that is speeding up sharply in the last day or two, each drop clearly bigger than
+  the one before (a real crash, not just "still drifting lower" - drifting is fine to buy).
 - An extremely low absolute price - liquidity and fill quality tend to be weaker.
 - Crypto moves much harder than shares, so judge each coin's fall against how far the
   others on the list have fallen rather than in isolation.
@@ -241,9 +236,52 @@ RED FLAGS THAT SHOULD WEIGH AGAINST A BUY
 }
 
 
+# The shared wording on sizing / holding / cash, which leans cautious. Every
+# style uses it except where STANCE overrides it, so momentum and dip read
+# exactly as before.
+_DEFAULT_STANCE = {
+    "sizing_line": 'Size positions conservatively relative to the capital you are told you have available.\n',
+    "hold_section": 'HOLDING IS A REAL DECISION, NOT A DEFAULT FAILURE\nYou do not need to act every cycle. Holding is often correct when no candidate presents a\ngenuinely clean setup. Do not force a trade just to appear productive.\n',
+    "cash_line": 'Holding cash\nis always better than buying something you do not believe in.',
+}
+
+# dip_anytime's whole point is buying without waiting, but the shared "holding
+# is often correct / size conservatively / cash is always better" wording won
+# out: with real (closes-based) data agent-001 still held cycle after cycle
+# with $477 idle, reasoning "they're near their lows, the slide may not be
+# over" - i.e. waiting for exactly the bounce this style skips. Owner asked
+# (2 Dec 2026) to make it less cautious. Buying is the default here; holding
+# needs a named red flag. The risk layer, size caps and exits are unchanged.
+STANCE = {
+    "dip_anytime": {
+        "sizing_line": (
+            "For a coin you decide to buy, use the full amount your buy limit allows (the message\n"
+            "says what that is) - the risk layer trims anything too big, so you do not need to\n"
+            "shrink it yourself.\n"),
+        "hold_section": (
+            "BUYING IS YOUR DEFAULT - HOLDING NEEDS A REASON\n"
+            "Your job is to put spare cash into sound coins while they are on sale. Cash sitting idle\n"
+            "earns nothing, so waiting is not free. If a coin on the list is an established coin whose\n"
+            "fall is roughly in line with the others on the list, and it shows none of the red flags\n"
+            "above, buy it. Being close to its recent low is the whole point of this approach, not a\n"
+            "reason to wait - do not hold out for a bounce or for the fall to \"finish\". Only hold when\n"
+            "every candidate shows a specific red flag, and name that flag. If you already own a coin\n"
+            "and still have spare cash, that is not a reason to hold either. The safety net and the size\n"
+            "limits protect you if a pick keeps falling.\n"),
+        "cash_line": (
+            "Each pick still has to stand on its own - but a sound coin at an ordinary discount does\n"
+            "stand on its own."),
+    },
+}
+
+
 def build_playbook(style):
     section, stop = STYLE_GUIDES.get(style, STYLE_GUIDES["momentum"])
-    return PLAYBOOK.replace("{style_section}", section).replace("{stop_guidance}", stop)
+    stance = {**_DEFAULT_STANCE, **STANCE.get(style, {})}
+    text = PLAYBOOK.replace("{style_section}", section).replace("{stop_guidance}", stop)
+    for key, value in stance.items():
+        text = text.replace("{" + key + "}", value)
+    return text
 
 
 def get_my_status():
@@ -279,9 +317,11 @@ def _competition_text(status):
                      f"{comp.get('your_buy_pct', 0.4):.0%} of your money into a single buy. "
                      f"Every further win in a row raises that a little more.")
     elif comp.get("king"):
-        king_line = f"{comp['king']} is king today - it won the last round and gets bigger buys than you."
+        king_line = (f"{comp['king']} is king today - it won the last round and gets bigger buys than you. "
+                     f"You can put up to {comp.get('your_buy_pct', 0.25):.0%} of your money into a single buy.")
     else:
-        king_line = "Nobody has been crowned yet - today decides the first king."
+        king_line = ("Nobody has been crowned yet - today decides the first king. "
+                     f"You can put up to {comp.get('your_buy_pct', 0.4):.0%} of your money into a single buy.")
     today = comp.get("today_pct") or {}
     mine = today.get(AGENT_NAME)
     others = ", ".join(f"{n} {p:+.2f}%" for n, p in today.items() if n != AGENT_NAME)
