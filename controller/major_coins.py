@@ -162,8 +162,15 @@ def screen_dips(cfg, require_bounce=True):
     for sym, bs in bars.items():
         if sym not in prices or len(bs) < 48:
             continue
-        levels[sym] = (prices[sym], max(float(b.high) for b in bs),
-                       min(float(b.low) for b in bs[-48:]), max(float(b.high) for b in bs[-48:]))
+        # Hourly CLOSES, not highs/lows: Alpaca's hourly bars carry stray bad
+        # trades (the same fake prints that inflated the early backtests).
+        # Using bar highs, 10 of 25 coins looked 11-38% below their week high
+        # when they were really 2-6% down (CRV "-38.5%" while trading in a 7%
+        # band all week) - the deepest-first shortlist was mostly fakes, and
+        # Claude rightly refused them ("something has gone wrong with them"),
+        # holding 100+ times in a day with $477 idle.
+        closes = [float(b.close) for b in bs]
+        levels[sym] = (prices[sym], max(closes), min(closes[-48:]), max(closes[-48:]))
         # Price at this hour on each of the last 7 days, for Claude's context.
         daily_closes[sym] = [float(f"{float(bs[i].close):.8g}") for i in range(len(bs) - 1, -1, -24)][::-1]
     ranked = rank_by_dip(levels, cfg["dip_min_drop_pct"], cfg["dip_bounce_min_pct"],

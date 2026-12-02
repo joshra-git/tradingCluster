@@ -549,6 +549,16 @@ were worse still ($3: −13.6% / −9.4%, 0/6); "no target, keep 70% once up $3"
 averaged positive only because one rebound window (+52% / +75%) carried it -
 2/6 windows positive. Bitcoin itself: −4.3%. No tested rule has a reliable edge.
 
+**Live hourly bars have the same fake prints - use closes, not highs/lows.**
+`screen_dips()` built week/48h highs and lows from hourly bar highs/lows. On
+2 Dec 2026 that made 10 of 25 coins look 11-38% below their week high when
+they were 2-6% down (CRV "-38.5%" while trading in a 7% band). The
+deepest-first shortlist was mostly fakes, Claude correctly called them
+"something has gone wrong", and agent-001 held 116 times in 12h with $477
+idle. Both `screen_dips()` and `get_crypto_24h_stats()` (spike guardrail) now
+use hourly closes. If agents hold for "odd data" reasons, compare the
+shortlist's `from_week_high_change_pct` against `daily_prices_last_week`.
+
 **The stop-losses only exist while the computer is on.** Every exit lives in
 the Controller's 60-second loop - nothing is held at the broker. The host was
 off for 28 days (26 Oct - 23 Nov 2026) while the market fell ~23%; positions

@@ -509,8 +509,10 @@ def get_crypto_24h_stats(symbol):
         bars = crypto_data_client.get_crypto_bars(req)[symbol][-24:]
         if len(bars) < 2:
             return None
-        high_24h = max(float(b.high) for b in bars)
-        low_24h = min(float(b.low) for b in bars)
+        # Closes, not bar highs/lows - a single bad print in a bar's high made
+        # the "pulled back from its high" check pass when it shouldn't.
+        high_24h = max(float(b.close) for b in bars)
+        low_24h = min(float(b.close) for b in bars)
         open_24h = float(bars[0].open)
         current = get_crypto_price(symbol)
         change_pct = (current - open_24h) / open_24h * 100 if open_24h else 0
