@@ -191,7 +191,7 @@ Python on the ledger - no model calls.
 | Dip-buy guardrail (crypto) | Won't buy something already up more than `crypto_max_24h_runup_pct` (10%) in 24h without at least `crypto_min_pullback_from_high_pct` pullback from that high. **Both conditions together** (`risk.spiked_without_pullback()`, shared with the `/screen` pre-filter) — the two used to be checked independently, which blocked every coin within 1% of its daily high, i.e. every steady climber. Enforced here as the real backstop; also pre-filtered out of the shortlist in `/screen` so it doesn't cost a call to find out. |
 | Position size | Each buy at most `max_position_pct` (**0.40** since late Oct 2026, was 0.25) of the agent's total capital, capped at its cash, scaled by the market regime multiplier (neutral halves it). It caps each *order*, not the total per coin: agents can add to a position, and the prompt now says adding to a pick that's working is fine. |
 | Per-coin cap | Total held in one coin ≤ `max_single_coin_pct` (50%) of the agent's capital; buys trimmed to fit or refused. |
-| Stop-out cool-down | A coin this agent's trailing stop / stop-loss sold in the last `stop_out_cooldown_hours` (24) can't be bought back. Also dropped from its `/screen` shortlist so it costs no call. |
+| Stop-out cool-down | A coin this agent's trailing stop / stop-loss sold in the last `stop_out_cooldown_hours` (24) can't be bought back - unless the market brake has come good since, which clears every cool-down. Also dropped from its `/screen` shortlist so it costs no call. |
 | Committed cash | Several buys may be in flight at once; unfilled buys' `trades.est_cost` is subtracted from the balance before sizing (`db.agent_pending_buy_value`). Replaced a blunt one-order-in-flight rule. |
 | Whole shares | Stocks round **down** to whole shares; crypto allows fractions |
 | Daily loss | Agent halts for the day past `max_daily_loss_pct` |
@@ -859,7 +859,12 @@ sizing bug.
   trailing stop / stop-loss sells a coin, that agent can't buy it back for
   24h - hidden from its `/screen` shortlist and refused in `/propose`
   (`db.recent_stop_out_symbols()`). Per agent; take-profit and profit-lock
-  sells don't count. History of the switch-off: it had read 0/100 for a week (BTC
+  sells don't count. **When the brake comes good, every cool-down clears**
+  (owner's rule, so a recovered coin isn't missed): stop-outs from before
+  `db.brake_lifted_at()` - the first genuine neutral/risk-on reading after
+  the last risk-off one; an `unknown` (failed read) doesn't count - are
+  ignored, and Telegram sends "Market brake lifted" listing the coins back on
+  the list (`refresh_regime()`). History of the switch-off: it had read 0/100 for a week (BTC
   −18.5% over 20 days, 0 of 25 coins above their 50-day average), and Claude
   was choosing buys hourly only for the brake to reject them. Clean-data
   backtest (30 Nov 2026, live config, six 60-day windows) came back the same

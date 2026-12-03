@@ -338,6 +338,20 @@ def notify_daily_summary(total_now, total_24h_ago, buys, sells, realised_pnl_24h
     _send("\n".join(lines))
 
 
+def notify_brake_lifted(score, regime, cleared):
+    """The market brake has come good: buying is allowed again, and every coin
+    the safety net sold during the slide gets a fresh look."""
+    size = "full size" if regime == "risk-on" else "half size for now"
+    lines = [f"\U0001F7E2 <b>Market brake lifted</b> - score {int(score)}/100, buying again ({size})."]
+    if cleared:
+        lines.append("")
+        lines.append("Coins sold by the safety net are back on the list:")
+        for name, syms in cleared.items():
+            coins = ", ".join(html.escape(x.split("/")[0]) for x in syms)
+            lines.append(f"• {html.escape(name)}: {coins}")
+    _send("\n".join(lines))
+
+
 def notify_cost_breaker(tripped, cost_7d, profit_7d, cost_is_real):
     label = "real billed" if cost_is_real else "estimated"
     if tripped:

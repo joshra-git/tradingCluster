@@ -64,6 +64,18 @@ _cost_breaker = {"tripped": False}
 # touch Postgres or Alpaca directly.
 # ---------------------------------------------------------------------------
 
+def cooling_off_symbols(agent_id, asset_class, cfg):
+    """Coins this agent may not buy back yet after a safety-net sale. All of
+    them are cleared the moment the market brake comes good (see
+    db.recent_stop_out_symbols) - only while the brake is in use, since with
+    it switched off its readings aren't being refreshed."""
+    hours = cfg.get("stop_out_cooldown_hours", 24)
+    if not hours:
+        return set()
+    lifted = db.brake_lifted_at(asset_class) if cfg.get("regime_filter_enabled", True) else None
+    return db.recent_stop_out_symbols(agent_id, hours, cleared_since=lifted)
+
+
 @app.route("/propose", methods=["POST"])
 def propose():
     body = request.get_json(force=True)
@@ -142,7 +154,7 @@ def propose():
     # this is the backstop for a proposal that names one anyway.
     cooldown_h = cfg.get("stop_out_cooldown_hours", 24)
     if (body["side"] == "buy" and cooldown_h
-            and body["symbol"] in db.recent_stop_out_symbols(agent["id"], cooldown_h)):
+            and body["symbol"] in cooling_off_symbols(agent["id"], asset_class, cfg)):
         return jsonify({"approved": False,
                         "reason": (f"the safety net sold {body['symbol']} for this agent in the last "
                                    f"{cooldown_h:g} hours - waiting before buying it back")}), 200
@@ -317,7 +329,7 @@ def screen():
         if shortlist and agent_name and cooldown_h:
             agent_row = db.get_agent(agent_name)
             if agent_row:
-                cooling = db.recent_stop_out_symbols(agent_row["id"], cooldown_h) & set(shortlist)
+                cooling = cooling_off_symbols(agent_row["id"], asset_class, cfg) & set(shortlist)
                 if cooling:
                     log.info(f"{agent_name}: leaving {', '.join(sorted(cooling))} off the shortlist - "
                              f"sold by the safety net in the last {cooldown_h:g}h")
@@ -1102,7 +1114,24 @@ def refresh_regime():
     for ac in tier_config.enabled_asset_classes(cfg):
         try:
             r = market_regime.compute(ac)
+            # A lift is defined in one place (db.brake_lifted_at) so the
+            # message below can never disagree with what the cool-down does.
+            brake_was_on = (cfg.get("regime_filter_enabled", True)
+                            and r["regime"] in ("neutral", "risk-on")
+                            and db.brake_lifted_at(ac) is None)
+            # Who is cooling off right now, measured BEFORE this reading lands
+            # - once it does, a lift clears them all and the list is empty.
+            cooling = {}
+            if brake_was_on:
+                for a in db.list_active_agents():
+                    if db.agent_asset_class(a) == ac:
+                        syms = cooling_off_symbols(a["id"], ac, cfg)
+                        if syms:
+                            cooling[a["name"]] = sorted(syms)
             db.record_regime(ac, r["score"], r["regime"], r["components"])
+            if brake_was_on and db.brake_lifted_at(ac) is not None:
+                log.info(f"market brake lifted [{ac}]: {r['regime']} - cool-downs cleared: {cooling}")
+                telegram_client.notify_brake_lifted(r["score"], r["regime"], cooling)
             log.info(f"regime [{ac}]: {r['score']}/100 = {r['regime']} "
                      f"(exposure {market_regime.exposure_multiplier(r['score'], cfg):.0%})")
         except Exception as e:
