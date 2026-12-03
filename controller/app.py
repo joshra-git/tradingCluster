@@ -137,6 +137,16 @@ def propose():
         return jsonify({"approved": False,
                         "reason": "Claude spend has outrun trading profit this week - no new positions"}), 200
 
+    # Cool-down after a safety-net sale: no buying the same coin back for a
+    # while (see db.recent_stop_out_symbols). /screen already hides these, so
+    # this is the backstop for a proposal that names one anyway.
+    cooldown_h = cfg.get("stop_out_cooldown_hours", 24)
+    if (body["side"] == "buy" and cooldown_h
+            and body["symbol"] in db.recent_stop_out_symbols(agent["id"], cooldown_h)):
+        return jsonify({"approved": False,
+                        "reason": (f"the safety net sold {body['symbol']} for this agent in the last "
+                                   f"{cooldown_h:g} hours - waiting before buying it back")}), 200
+
     claimed = db.symbols_claimed_by_others(agent["id"])
     agent = {**agent, "position_value": db.agent_position_value(agent["id"])}
     approved, reason, sized_qty = risk.validate_proposal(
@@ -300,6 +310,18 @@ def screen():
                 log.info(f"dropping {', '.join(sorted(dead))} from the shortlist - "
                          f"orders for these keep being accepted but never fill")
                 shortlist = {k: v for k, v in shortlist.items() if k not in dead}
+
+        # And coins this agent's safety net sold recently - /propose would
+        # refuse them (stop-out cool-down), so don't pay Claude to pick one.
+        cooldown_h = cfg.get("stop_out_cooldown_hours", 24)
+        if shortlist and agent_name and cooldown_h:
+            agent_row = db.get_agent(agent_name)
+            if agent_row:
+                cooling = db.recent_stop_out_symbols(agent_row["id"], cooldown_h) & set(shortlist)
+                if cooling:
+                    log.info(f"{agent_name}: leaving {', '.join(sorted(cooling))} off the shortlist - "
+                             f"sold by the safety net in the last {cooldown_h:g}h")
+                    shortlist = {k: v for k, v in shortlist.items() if k not in cooling}
 
         # The dashboard cache holds ONE shortlist. With agents on different
         # styles, both writing to it would make the dashboard flip between two

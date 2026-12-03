@@ -66,8 +66,10 @@ data:
     # Dip-style agents: how far below the 7-day high a coin must be. Owner
     # lowered 5 -> 3 (Oct 2026); backtest: 3% was as good or steadier.
     dip_min_drop_pct: 3.0
-    # Market brake switched OFF by the owner (30 Nov 2026) - it had read 0/100
-    # for a week, blocking every buy. Meant as temporary: revisit once the
-    # clean-data backtest of brake on/off is in. Stop-losses are unaffected.
-    regime_filter_enabled: false
+    # Market brake: back ON (3 Dec 2026, owner's call) after a -$47 crash day
+    # with it off. Clean-data backtest: on beat off in 11 of 12 windows. It
+    # only blocks NEW buys in a bad market; holdings and safety nets carry on.
+    regime_filter_enabled: true
+    # After a safety net sells a coin, that agent can't buy it back for 24h.
+    stop_out_cooldown_hours: 24
 

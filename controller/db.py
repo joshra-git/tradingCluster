@@ -891,6 +891,30 @@ def nonexecutable_symbols(hours=24, min_failures=2):
         return {r[0] for r in cur.fetchall()}
 
 
+def recent_stop_out_symbols(agent_id, hours=24):
+    """Coins THIS agent's safety net (trailing stop / stop-loss) sold within
+    the last `hours`. The agent may not buy them back until the window passes.
+
+    Added after 2 Dec 2026: in a falling market agent-001 was stopped out of
+    ETH and bought it again about an hour later, only to be stopped out a
+    second time - two losses on one coin in one slide. A coin that just fell
+    through its safety net is still falling more often than not; the cooldown
+    makes the agent wait for the dust to settle instead of catching it again.
+    Per agent on purpose: the other agent's own stop-outs don't bar it.
+    Profit-lock and take-profit sells don't count - those were wins."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT DISTINCT symbol FROM trades
+            WHERE agent_id = %s AND side = 'sell'
+              AND status IN ('filled', 'accepted')
+              AND (reasoning LIKE 'Automatic exit by Controller - trailing stop%%'
+                   OR reasoning LIKE 'Automatic exit by Controller - stop-loss hit%%')
+              AND created_at > now() - make_interval(hours => %s)
+        """, (agent_id, hours))
+        return {r[0] for r in cur.fetchall()}
+
+
 def ensure_telegram_state_table():
     with get_conn() as conn:
         cur = conn.cursor()

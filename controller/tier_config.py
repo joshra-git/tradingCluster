@@ -45,6 +45,9 @@ DEFAULTS = {
     # Charged on paper AND live - in coins on a buy, in USD on a sell - and
     # never shown in accrued_fees. See app.fill_effect().
     "crypto_fee_pct": 0.25,
+    # After a trailing stop / stop-loss sells a coin, that agent can't buy the
+    # same coin again for this many hours (0 = off). See db.recent_stop_out_symbols().
+    "stop_out_cooldown_hours": 24,
     "exit_check_interval_seconds": 60,
     "take_profit_pct": 15.0,
     "default_stop_loss_pct": 8.0,
