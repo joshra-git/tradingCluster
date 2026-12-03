@@ -64,6 +64,18 @@ _cost_breaker = {"tripped": False}
 # touch Postgres or Alpaca directly.
 # ---------------------------------------------------------------------------
 
+def cooling_off_symbols(agent_id, asset_class, cfg):
+    """Coins this agent may not buy back yet after a safety-net sale. All of
+    them are cleared the moment the market brake comes good (see
+    db.recent_stop_out_symbols) - only while the brake is in use, since with
+    it switched off its readings aren't being refreshed."""
+    hours = cfg.get("stop_out_cooldown_hours", 24)
+    if not hours:
+        return set()
+    lifted = db.brake_lifted_at(asset_class) if cfg.get("regime_filter_enabled", True) else None
+    return db.recent_stop_out_symbols(agent_id, hours, cleared_since=lifted)
+
+
 @app.route("/propose", methods=["POST"])
 def propose():
     body = request.get_json(force=True)
@@ -137,6 +149,16 @@ def propose():
         return jsonify({"approved": False,
                         "reason": "Claude spend has outrun trading profit this week - no new positions"}), 200
 
+    # Cool-down after a safety-net sale: no buying the same coin back for a
+    # while (see db.recent_stop_out_symbols). /screen already hides these, so
+    # this is the backstop for a proposal that names one anyway.
+    cooldown_h = cfg.get("stop_out_cooldown_hours", 24)
+    if (body["side"] == "buy" and cooldown_h
+            and body["symbol"] in cooling_off_symbols(agent["id"], asset_class, cfg)):
+        return jsonify({"approved": False,
+                        "reason": (f"the safety net sold {body['symbol']} for this agent in the last "
+                                   f"{cooldown_h:g} hours - waiting before buying it back")}), 200
+
     claimed = db.symbols_claimed_by_others(agent["id"])
     agent = {**agent, "position_value": db.agent_position_value(agent["id"])}
     approved, reason, sized_qty = risk.validate_proposal(
@@ -195,9 +217,10 @@ def propose():
             telegram_client.notify_buy(agent_name, body["symbol"], sized_qty, filled_price,
                                         balance_before, new_balance,
                                         stop_loss_pct=body.get("stop_loss_pct"),
-                                        reasoning=body.get("reasoning"))
+                                        reasoning=body.get("reasoning"),
+                                        fee_pct=cfg.get("crypto_fee_pct", 0.25) if asset_class == "crypto" else 0)
         else:
-            telegram_client.notify_sell(agent_name, body["symbol"], sized_qty, filled_price, entry_price,
+            telegram_client.notify_sell(agent_name, body["symbol"], sized_qty, pos_price, entry_price,
                                          new_balance, is_auto_exit=False,
                                          opened_at=pos["opened_at"] if pos else None,
                                          reasoning=body.get("reasoning"))
@@ -299,6 +322,18 @@ def screen():
                 log.info(f"dropping {', '.join(sorted(dead))} from the shortlist - "
                          f"orders for these keep being accepted but never fill")
                 shortlist = {k: v for k, v in shortlist.items() if k not in dead}
+
+        # And coins this agent's safety net sold recently - /propose would
+        # refuse them (stop-out cool-down), so don't pay Claude to pick one.
+        cooldown_h = cfg.get("stop_out_cooldown_hours", 24)
+        if shortlist and agent_name and cooldown_h:
+            agent_row = db.get_agent(agent_name)
+            if agent_row:
+                cooling = cooling_off_symbols(agent_row["id"], asset_class, cfg) & set(shortlist)
+                if cooling:
+                    log.info(f"{agent_name}: leaving {', '.join(sorted(cooling))} off the shortlist - "
+                             f"sold by the safety net in the last {cooldown_h:g}h")
+                    shortlist = {k: v for k, v in shortlist.items() if k not in cooling}
 
         # The dashboard cache holds ONE shortlist. With agents on different
         # styles, both writing to it would make the dashboard flip between two
@@ -561,9 +596,11 @@ def sync_orders():
             telegram_client.notify_buy(t["agent_name"], t["symbol"], qty, price,
                                         balance_before, new_balance,
                                         stop_loss_pct=float(t["stop_loss_pct"]) if t["stop_loss_pct"] else None,
-                                        reasoning=t.get("reasoning"))
+                                        reasoning=t.get("reasoning"),
+                                        fee_pct=cfg.get("crypto_fee_pct", 0.25)
+                                        if db.agent_asset_class(agent) == "crypto" else 0)
         else:
-            telegram_client.notify_sell(t["agent_name"], t["symbol"], qty, price, entry_price,
+            telegram_client.notify_sell(t["agent_name"], t["symbol"], qty, pos_price, entry_price,
                                          new_balance, is_auto_exit=False,
                                          opened_at=pos["opened_at"] if pos else None,
                                          reasoning=t.get("reasoning"))
@@ -609,6 +646,9 @@ def _reconcile_position_qty(pos, agent_row, pos_asset_class, broker_qtys):
             log.error(f"position reconcile: {symbol} is gone at the broker for "
                       f"{pos['agent_name']} but could not price it to credit the ledger")
             return ledger_qty
+        if pos_asset_class == "crypto":
+            # A manual sale paid Alpaca's selling fee too.
+            price = risk.sellable_price(price, tier_config.load().get("crypto_fee_pct", 0.25))
         proceeds = ledger_qty * price
         new_balance = float(agent_row["current_balance"]) + proceeds
         db.update_balance(pos["agent_name"], new_balance)
@@ -663,6 +703,28 @@ compute_stop = risk.compute_stop
 take_profit_price = risk.take_profit_price
 
 
+def _crypto_exit_price(symbol, bid, screen_price, cfg):
+    """The price crypto exits are judged on: what selling one coin right now
+    would really put in the agent's cash (live bid minus the selling fee).
+
+    Before Dec 2026 exits used the broker's position price - the last trade,
+    which ran ~1% above the bid on LTC and could sit unchanged for minutes -
+    with no selling fee taken off, so a "$10 take-profit" banked about $7-9.
+    Stored as positions.last_price too, so /status, the daily summary, the
+    competition and the agents' prompts all see real money.
+
+    A missing bid, or one more than 5% under the screen price (a glitchy
+    quote, not a real market - a genuine fall moves the last trade too),
+    falls back to the screen price, still minus the fee, rather than firing a
+    stop on bad data."""
+    fee = cfg.get("crypto_fee_pct", 0.25)
+    if bid and (screen_price is None or bid >= screen_price * 0.95):
+        return risk.sellable_price(bid, fee)
+    log.warning(f"exit check: no usable live bid for {symbol} (bid={bid}, screen={screen_price}) "
+                f"- using the screen price minus the fee")
+    return risk.sellable_price(screen_price, fee)
+
+
 def enforce_exits():
     """Deterministic exit rules, run by the Controller every reconcile pass rather
     than waiting on an agent's next cycle or an LLM call succeeding. A stop-loss that
@@ -674,6 +736,8 @@ def enforce_exits():
 
     broker_prices = alpaca_client.broker_position_prices()
     broker_qtys = alpaca_client.broker_position_qtys()
+    crypto_bids = alpaca_client.crypto_bid_prices(
+        {p["symbol"] for p in db.list_open_positions() if "/" in p["symbol"]})
 
     # This used to refuse the whole reconcile step whenever more than one
     # position looked gone, on the theory that several vanishing at once meant
@@ -719,6 +783,8 @@ def enforce_exits():
         except Exception as e:
             log.error(f"exit check: could not price {symbol}: {e}")
             continue
+        if pos_asset_class == "crypto":
+            price = _crypto_exit_price(symbol, crypto_bids.get(symbol), price, cfg)
 
         db.update_position_price(pos["agent_id"], symbol, price)
         change_pct = (price - entry) / entry * 100
@@ -798,7 +864,7 @@ def enforce_exits():
             new_balance = float(agent["current_balance"]) + cash_delta
             db.update_balance(pos["agent_name"], new_balance)
             db.apply_fill_to_position(agent["id"], symbol, "sell", pos_qty, pos_price)
-            telegram_client.notify_sell(pos["agent_name"], symbol, sell_qty, filled_price, entry,
+            telegram_client.notify_sell(pos["agent_name"], symbol, sell_qty, pos_price, entry,
                                          new_balance, is_auto_exit=True,
                                          opened_at=pos["opened_at"], cause_reason=reason)
 
@@ -1048,7 +1114,24 @@ def refresh_regime():
     for ac in tier_config.enabled_asset_classes(cfg):
         try:
             r = market_regime.compute(ac)
+            # A lift is defined in one place (db.brake_lifted_at) so the
+            # message below can never disagree with what the cool-down does.
+            brake_was_on = (cfg.get("regime_filter_enabled", True)
+                            and r["regime"] in ("neutral", "risk-on")
+                            and db.brake_lifted_at(ac) is None)
+            # Who is cooling off right now, measured BEFORE this reading lands
+            # - once it does, a lift clears them all and the list is empty.
+            cooling = {}
+            if brake_was_on:
+                for a in db.list_active_agents():
+                    if db.agent_asset_class(a) == ac:
+                        syms = cooling_off_symbols(a["id"], ac, cfg)
+                        if syms:
+                            cooling[a["name"]] = sorted(syms)
             db.record_regime(ac, r["score"], r["regime"], r["components"])
+            if brake_was_on and db.brake_lifted_at(ac) is not None:
+                log.info(f"market brake lifted [{ac}]: {r['regime']} - cool-downs cleared: {cooling}")
+                telegram_client.notify_brake_lifted(r["score"], r["regime"], cooling)
             log.info(f"regime [{ac}]: {r['score']}/100 = {r['regime']} "
                      f"(exposure {market_regime.exposure_multiplier(r['score'], cfg):.0%})")
         except Exception as e:

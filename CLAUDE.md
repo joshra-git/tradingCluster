@@ -107,6 +107,14 @@ default `momentum`). Three exist:
   7-day high and below the 48-hour high, **no wait for a bounce**
   (`rank_by_dip(..., require_bounce=False)`). More upside in sharp rebounds,
   worse when a fall keeps going.
+  **Its prompt makes buying the default** (`agent.STANCE["dip_anytime"]`,
+  owner's request 2 Dec 2026): the shared "size conservatively / holding is
+  often correct / cash is always better" wording made it hold cycle after
+  cycle with $477 idle, reasoning "near its low, the slide may not be over" -
+  waiting for the very bounce this style skips. Now: use the full buy limit,
+  hold only when every candidate shows a named red flag. First decision after
+  the change bought LINK + AVAX. Other styles' prompts are byte-identical
+  (`_DEFAULT_STANCE`). Every risk rail is unchanged.
 
 Clean-data backtest of the live config (Dec 2026, brake on, fees): dip
 −3.8% avg per 60 days (1 of 6 windows positive), dip_anytime −8.7% (0 of 6),
@@ -183,6 +191,7 @@ Python on the ledger - no model calls.
 | Dip-buy guardrail (crypto) | Won't buy something already up more than `crypto_max_24h_runup_pct` (10%) in 24h without at least `crypto_min_pullback_from_high_pct` pullback from that high. **Both conditions together** (`risk.spiked_without_pullback()`, shared with the `/screen` pre-filter) — the two used to be checked independently, which blocked every coin within 1% of its daily high, i.e. every steady climber. Enforced here as the real backstop; also pre-filtered out of the shortlist in `/screen` so it doesn't cost a call to find out. |
 | Position size | Each buy at most `max_position_pct` (**0.40** since late Oct 2026, was 0.25) of the agent's total capital, capped at its cash, scaled by the market regime multiplier (neutral halves it). It caps each *order*, not the total per coin: agents can add to a position, and the prompt now says adding to a pick that's working is fine. |
 | Per-coin cap | Total held in one coin ≤ `max_single_coin_pct` (50%) of the agent's capital; buys trimmed to fit or refused. |
+| Stop-out cool-down | A coin this agent's trailing stop / stop-loss sold in the last `stop_out_cooldown_hours` (24) can't be bought back - unless the market brake has come good since, which clears every cool-down. Also dropped from its `/screen` shortlist so it costs no call. |
 | Committed cash | Several buys may be in flight at once; unfilled buys' `trades.est_cost` is subtracted from the balance before sizing (`db.agent_pending_buy_value`). Replaced a blunt one-order-in-flight rule. |
 | Whole shares | Stocks round **down** to whole shares; crypto allows fractions |
 | Daily loss | Agent halts for the day past `max_daily_loss_pct` |
@@ -206,6 +215,20 @@ agent doubling its own money triggers a spawn.
 All three live in `risk.py` as pure functions (`take_profit_price()`,
 `compute_stop()`), called by `enforce_exits()` every 60s, by the `/status`
 snapshot, and by the backtester - one definition, so the three can't drift.
+
+**All three judge crypto on real money** (since 1 Dec 2026):
+`app._crypto_exit_price()` prices each coin at the live **bid** minus the
+0.25% selling fee (`risk.sellable_price()`), against an entry price that
+already includes the buying fee (`fill_effect()`). That value is also stored
+as `positions.last_price` and the high-water mark, so `/status`, the daily
+summary, competition scoring and the agents' prompts all show what a sale
+would really return. Before this, exits used Alpaca's position price (the
+last trade - ~1% above the bid on LTC, and can sit unchanged for minutes)
+with no selling fee, so a "$10 take-profit" banked about $7-9. A missing
+bid, or one >5% below the screen price, falls back to screen price minus
+the fee. The backtester mirrors it (exits on price × (1 − cost), entry
+cost-inclusive); on clean data it moved the 6-window averages ~+0.5%.
+
 Whichever fires first:
 
 1. **Take-profit** - sell once unrealised profit reaches
@@ -314,9 +337,9 @@ design — a brake you can disable whenever it is inconvenient is not a brake.
 **Backtested on clean data (30 Nov 2026):** for the dip strategies it cuts
 losses roughly by two-thirds (dip_anytime −8.7% on vs −26.0% off per 60 days;
 dip −3.8% vs −17.2%; on beat off in 11 of 12 window/strategy pairs). It does
-not make either strategy profitable. **Currently switched off** by the owner
-(`regime_filter_enabled: false`) - see "Current state". While it's off,
-Telegram omits the "market mood" line.
+not make either strategy profitable. **Back on since 3 Dec 2026** (it was
+off 30 Nov - 3 Dec) - see "Current state". While it's off, Telegram omits
+the "market mood" line.
 
 ## Cost control
 
@@ -535,6 +558,16 @@ were worse still ($3: −13.6% / −9.4%, 0/6); "no target, keep 70% once up $3"
 averaged positive only because one rebound window (+52% / +75%) carried it -
 2/6 windows positive. Bitcoin itself: −4.3%. No tested rule has a reliable edge.
 
+**Live hourly bars have the same fake prints - use closes, not highs/lows.**
+`screen_dips()` built week/48h highs and lows from hourly bar highs/lows. On
+2 Dec 2026 that made 10 of 25 coins look 11-38% below their week high when
+they were 2-6% down (CRV "-38.5%" while trading in a 7% band). The
+deepest-first shortlist was mostly fakes, Claude correctly called them
+"something has gone wrong", and agent-001 held 116 times in 12h with $477
+idle. Both `screen_dips()` and `get_crypto_24h_stats()` (spike guardrail) now
+use hourly closes. If agents hold for "odd data" reasons, compare the
+shortlist's `from_week_high_change_pct` against `daily_prices_last_week`.
+
 **The stop-losses only exist while the computer is on.** Every exit lives in
 the Controller's 60-second loop - nothing is held at the broker. The host was
 off for 28 days (26 Oct - 23 Nov 2026) while the market fell ~23%; positions
@@ -663,6 +696,18 @@ trading-$c:latest ...` tags `trading-agentatest` - the build "succeeds",
 `kind load` and the rollout run, and the pods keep the old image. Write
 `trading-${c}:latest`. Verify a deploy by checking the startup log line
 (`model=...`) or grepping the file inside the image, not by the build output.
+
+**Crypto quantities must be rounded DOWN to 6 decimals.** Alpaca takes crypto
+qty to 6 dp and rejects a sell for more than is held. `validate_proposal()`
+used `round(qty, 6)` and exits sent the ledger's 12-dp qty - both asked for
+5.563031 LTC against 5.563030566 held ("insufficient balance"), so every exit
+on that position would have failed every pass. `risk._floor6()` and
+`submit_market_order()` now floor; the ledger drops the leftover crumb.
+
+**Alpaca's position P/L is not what a sale returns.** Cost basis = fill price
+× coins held, so it omits the buying fee; it prices at the last trade (can be
+stale); and it ignores the selling fee. Proved 1 Dec 2026: screen +$2.97 on
+LTC, actual sale −$0.36. Exits use `app._crypto_exit_price()` for this reason.
 
 **Crypto orders need `TimeInForce.GTC`.** `DAY` is invalid for a 24/7 market.
 
@@ -805,8 +850,21 @@ sizing bug.
 - `enforce_diversification` is **false** in the live ConfigMap (late Oct
   2026) — agents may hold the same coin. It has flipped before; check the
   live ConfigMap before trusting this.
-- **Regime filter switched OFF** (`regime_filter_enabled: false`, 30 Nov
-  2026, owner's call, meant as temporary). It had read 0/100 for a week (BTC
+- **Regime filter back ON** (`regime_filter_enabled: true`, 3 Dec 2026,
+  owner's call). It was off 30 Nov - 3 Dec; on 2-3 Dec, with it off and
+  dip_anytime told to buy by default, a crash (BTC −9% in 24h, all 25 coins
+  down) produced seven trailing-stop exits for −$47 in a day, including ETH
+  bought back an hour after being stopped out. That is also why the
+  **stop-out cool-down** exists (`stop_out_cooldown_hours`, 24): after a
+  trailing stop / stop-loss sells a coin, that agent can't buy it back for
+  24h - hidden from its `/screen` shortlist and refused in `/propose`
+  (`db.recent_stop_out_symbols()`). Per agent; take-profit and profit-lock
+  sells don't count. **When the brake comes good, every cool-down clears**
+  (owner's rule, so a recovered coin isn't missed): stop-outs from before
+  `db.brake_lifted_at()` - the first genuine neutral/risk-on reading after
+  the last risk-off one; an `unknown` (failed read) doesn't count - are
+  ignored, and Telegram sends "Market brake lifted" listing the coins back on
+  the list (`refresh_regime()`). History of the switch-off: it had read 0/100 for a week (BTC
   −18.5% over 20 days, 0 of 25 coins above their 50-day average), and Claude
   was choosing buys hourly only for the brake to reject them. Clean-data
   backtest (30 Nov 2026, live config, six 60-day windows) came back the same

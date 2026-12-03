@@ -891,6 +891,54 @@ def nonexecutable_symbols(hours=24, min_failures=2):
         return {r[0] for r in cur.fetchall()}
 
 
+def brake_lifted_at(asset_class):
+    """When the market brake last came good: the first genuine neutral or
+    risk-on reading after the most recent risk-off one ('unknown' - a failed
+    data read - doesn't count as good news). None while the brake is
+    still on, or if it has never been on."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT min(computed_at) FROM market_regime
+            WHERE asset_class = %s AND regime IN ('neutral', 'risk-on')
+              AND computed_at > (SELECT max(computed_at) FROM market_regime
+                                 WHERE asset_class = %s AND regime = 'risk-off')
+        """, (asset_class, asset_class))
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
+def recent_stop_out_symbols(agent_id, hours=24, cleared_since=None):
+    """Coins THIS agent's safety net (trailing stop / stop-loss) sold within
+    the last `hours`. The agent may not buy them back until the window passes.
+
+    Added after 2 Dec 2026: in a falling market agent-001 was stopped out of
+    ETH and bought it again about an hour later, only to be stopped out a
+    second time - two losses on one coin in one slide. A coin that just fell
+    through its safety net is still falling more often than not; the cooldown
+    makes the agent wait for the dust to settle instead of catching it again.
+    Per agent on purpose: the other agent's own stop-outs don't bar it.
+    Profit-lock and take-profit sells don't count - those were wins.
+
+    cleared_since (the owner's rule, 3 Dec 2026): when the market brake comes
+    good, every coin gets a fresh look - a stop-out from before that moment no
+    longer counts, however recent. The crash that triggered the safety net is
+    over by the brake's own measure, and a coin that has recovered shouldn't be
+    missed because of it. Pass db.brake_lifted_at()."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT DISTINCT symbol FROM trades
+            WHERE agent_id = %s AND side = 'sell'
+              AND status IN ('filled', 'accepted')
+              AND (reasoning LIKE 'Automatic exit by Controller - trailing stop%%'
+                   OR reasoning LIKE 'Automatic exit by Controller - stop-loss hit%%')
+              AND created_at > now() - make_interval(hours => %s)
+              AND (%s::timestamptz IS NULL OR created_at > %s::timestamptz)
+        """, (agent_id, hours, cleared_since, cleared_since))
+        return {r[0] for r in cur.fetchall()}
+
+
 def ensure_telegram_state_table():
     with get_conn() as conn:
         cur = conn.cursor()

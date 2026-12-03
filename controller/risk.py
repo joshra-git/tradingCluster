@@ -3,6 +3,22 @@ Every proposal from an agent pod passes through here before it touches Alpaca.
 The model proposes; this file has the final veto. Keep these checks boring and
 deterministic on purpose - this is not a place for another LLM call.
 """
+import math
+
+
+def _floor6(qty):
+    """Crypto quantity to Alpaca's 6 decimals, rounded down."""
+    return math.floor(float(qty) * 1_000_000) / 1_000_000
+
+
+def sellable_price(bid, fee_pct):
+    """What one coin really turns into if sold now: the live bid minus
+    Alpaca's selling fee. Crypto exits compare THIS against the entry price
+    (which already includes the buying fee - see app.fill_effect), so the
+    $10 take-profit, the give-back guard and the trailing stop all measure
+    money you would actually get back, not the screen price. Shared with the
+    backtester."""
+    return bid * (1 - fee_pct / 100)
 
 
 def compute_stop(entry, price, qty, hwm, stop_loss_pct_override, pos_asset_class, cfg):
@@ -170,7 +186,7 @@ def validate_proposal(agent, proposal, config, todays_pnl, account_day_trade_cou
         budget = position_cap
         raw_qty = budget / max(ref_price, 0.01)
         if allows_fractions:
-            qty = round(raw_qty, 6)
+            qty = _floor6(raw_qty)
             if qty <= 0:
                 return False, f"position budget of ${budget:,.2f} is too small to buy any {symbol}", 0
         else:
@@ -199,5 +215,7 @@ def validate_proposal(agent, proposal, config, todays_pnl, account_day_trade_cou
         return False, "proposed quantity rounds down to zero whole shares", 0
 
     if allows_fractions:
-        return True, resize_note, round(qty, 6)
+        # DOWN, never to nearest: rounding up a full-position sell asks for
+        # more coins than are held and Alpaca rejects it outright.
+        return True, resize_note, _floor6(qty)
     return True, resize_note, int(qty) if side == "buy" else qty

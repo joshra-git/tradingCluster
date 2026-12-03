@@ -2,6 +2,7 @@
 Thin wrapper around alpaca-py. The Controller is the ONLY thing in this
 system that ever imports this module - agent pods never talk to Alpaca directly.
 """
+import math
 import os
 import logging
 import requests
@@ -287,6 +288,14 @@ def submit_market_order(symbol, side, qty, client_order_id, asset_class="stocks"
     # stocks do not, which is why qty is only forced to a whole number upstream
     # for stocks.
     tif = TimeInForce.GTC if asset_class == "crypto" else TimeInForce.DAY
+    if asset_class == "crypto":
+        # Alpaca takes crypto qty to 6 decimals and rejects a sell for more
+        # than is held. Rounding to NEAREST (as risk.validate_proposal did) or
+        # sending the ledger's 12-decimal qty both asked for 5.563031 LTC
+        # against 5.563030566 held -> "insufficient balance", which would have
+        # failed every exit on that position. Always round DOWN; the ledger
+        # drops the sub-0.0001 crumb left behind (db.apply_fill_to_position).
+        qty = math.floor(float(qty) * 1_000_000) / 1_000_000
     order = MarketOrderRequest(
         symbol=symbol,
         qty=qty,
@@ -444,6 +453,26 @@ def broker_position_prices():
     return out
 
 
+def crypto_bid_prices(ledger_symbols):
+    """Ledger-format symbol -> the live bid: what a buyer will pay right now,
+    i.e. what a market sell actually gets (before Alpaca's fee). The position
+    price above is NOT this - it's the last trade, which sat ~1% above the bid
+    on LTC and can stay unchanged for minutes. Exits use the bid so "$10
+    profit" means $10 you'd really get. Returns {} on a failed read; callers
+    fall back per symbol."""
+    if not ledger_symbols:
+        return {}
+    try:
+        quotes = crypto_data_client.get_crypto_latest_quote(
+            CryptoLatestQuoteRequest(symbol_or_symbols=list(ledger_symbols)))
+        # Quote keys are already ledger format ('LTC/USD') - unlike positions.
+        return {s: float(q.bid_price) for s, q in quotes.items()
+                if q.bid_price and float(q.bid_price) > 0}
+    except Exception as e:
+        log.error(f"could not read live crypto bids: {e}")
+        return {}
+
+
 def broker_position_qtys():
     """Ledger-format symbol -> actual qty currently held at the broker. Used
     to true up the ledger when a position was closed (or partially drifted)
@@ -480,8 +509,10 @@ def get_crypto_24h_stats(symbol):
         bars = crypto_data_client.get_crypto_bars(req)[symbol][-24:]
         if len(bars) < 2:
             return None
-        high_24h = max(float(b.high) for b in bars)
-        low_24h = min(float(b.low) for b in bars)
+        # Closes, not bar highs/lows - a single bad print in a bar's high made
+        # the "pulled back from its high" check pass when it shouldn't.
+        high_24h = max(float(b.close) for b in bars)
+        low_24h = min(float(b.close) for b in bars)
         open_24h = float(bars[0].open)
         current = get_crypto_price(symbol)
         change_pct = (current - open_24h) / open_24h * 100 if open_24h else 0
