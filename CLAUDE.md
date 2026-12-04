@@ -207,8 +207,16 @@ Python on the ledger - no model calls.
   remaining balance returns to `unallocated_pool`.
 - Injected capital only goes to agents with a positive rolling P&L trend.
 
-`max_capital` is **per agent, not per account**. At min 250 / max 500, one
-agent doubling its own money triggers a spawn.
+`max_capital` is **per agent, not per account**, and it's stored on each
+agent's row (`agents.max_capital`) - changing the ConfigMap only affects
+agents created afterwards; existing ones need an `UPDATE agents`. The check
+is on **cash**, not total value, so an agent that sells everything can cross
+it without having grown. **Raised 500 → 800 on 4 Dec 2026** for exactly that:
+bootstrap gave each agent $606, and when agent-002 went to cash ($579) it
+tried to split despite being ~$27 down. That also exposed a Decimal - float
+crash in `db.spawn_sibling_transaction()` (rolled back, so no money moved,
+but it failed every minute for 13 hours) - fixed; the split had never once
+run successfully before.
 
 ### Exits (crypto): take-profit, give-back guard, trailing stop
 
@@ -829,7 +837,7 @@ sizing bug.
   plus a hard instruction in the playbook; not enforced). This replaced
   multi-paragraph per-candidate essays that were driving output tokens (and
   cost) far higher than the "3-4 short sentences" the prompt always asked for.
-- `min_capital: 250`, `max_capital: 500`, 2 agents at bootstrap. Bootstrap now
+- `min_capital: 250`, `max_capital: 800` (was 500 until 4 Dec 2026), 2 agents at bootstrap. Bootstrap now
   divides *all* available broker cash evenly across the initial agents
   (`available / n`) rather than seeding each at a fixed `min_capital` and
   leaving the remainder with no ledger row at all — that remainder was real

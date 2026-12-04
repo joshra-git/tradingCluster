@@ -832,10 +832,14 @@ def spawn_sibling_transaction(parent_name, child_name, amount, strategy):
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute("SELECT * FROM agents WHERE name = %s FOR UPDATE", (parent_name,))
         parent = cur.fetchone()
-        if parent is None or parent["current_balance"] < amount:
+        # NUMERIC comes back as Decimal and Decimal - float raises TypeError;
+        # this line never ran until an agent first went over max_capital in
+        # cash (3 Dec 2026), then failed - harmlessly rolled back - every minute.
+        amount = float(amount)
+        if parent is None or float(parent["current_balance"]) < amount:
             raise ValueError("parent agent missing or insufficient balance for spawn")
 
-        new_parent_balance = parent["current_balance"] - amount
+        new_parent_balance = float(parent["current_balance"]) - amount
         cur.execute("UPDATE agents SET current_balance = %s, updated_at = now() WHERE name = %s",
                     (new_parent_balance, parent_name))
 

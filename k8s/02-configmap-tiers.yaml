@@ -12,7 +12,10 @@ data:
 
     # --- capital tiers ---
     min_capital: 250
-    max_capital: 500
+    # Raised 500 -> 800 (4 Dec 2026, owner's call): bootstrap gave each agent
+    # $606, already over 500, so a split fired the moment one went to cash -
+    # not because it had grown. 800 means a split only follows real growth.
+    max_capital: 800
     initial_pod_count: 2
     # Style for each agent created on a fresh start, in order (agent-001 first).
     initial_agent_styles: [dip_anytime, dip]

@@ -17,7 +17,7 @@ DEFAULTS = {
 
     # --- capital tiers ---
     "min_capital": 250,
-    "max_capital": 500,
+    "max_capital": 800,
     "initial_pod_count": 2,
     # Style for each agent created at bootstrap, in order (agent-001 first).
     # Empty or shorter than initial_pod_count = the rest default to momentum.
