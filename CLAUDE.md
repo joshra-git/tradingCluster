@@ -502,6 +502,13 @@ token must never be able to break a trade or crash the Controller.
   `_` keys), and each agent's cash/coins. Reads the stored hourly reading - no
   new fetches. `misfire_grace_time=3600` so a computer that slept through the
   send time still gets it on wake. Skipped while the brake is switched off.
+  Also shows a **top-3 shadow check** (owner's idea, 5 Dec 2026): BTC, ETH,
+  XRP each "good" above its own 50-day average; 3/3 full, 2/3 half, 0-1 no
+  buying. Display only - stored as `_top3` in `market_regime.components`,
+  never scored. Backtest (six 60-day windows): average better than the BTC
+  anchor (dip -3.3% vs -3.9%, dip_anytime -3.7% vs -7.7%, worst drop ~-14%
+  vs ~-24%) but the gain is almost all the Oct-Nov 2026 crash window; same
+  or worse in 4 of the other 5. Watch it live before switching.
 - **Daily summary** — a cron job (`daily_summary()`) timed to
   `crypto_active_end_hour`/`crypto_timezone`, framed around the last 24 hours:
   one-line total + 24h change, buys/sells with realised P&L, one line per
