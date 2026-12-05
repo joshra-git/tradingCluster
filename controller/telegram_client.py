@@ -383,6 +383,15 @@ def notify_brake_update(score, regime, components, prev_score, hours,
             mark = "\u2705" if pts >= 20 else "\u2796" if pts > 0 else "\u274C"
             lines.append(f"{mark} {label}: {detail or 'n/a'} ({pts} pts)")
 
+    # Owner's alternative brake, shown alongside for comparison - not used.
+    top3 = c.get("_top3") or []
+    if len(top3) == 3:
+        good = sum(1 for _, pct in top3 if pct > 0)
+        verdict = {3: "would buy at full size", 2: "would buy at half size"}.get(good, "would not buy")
+        marks = "  ".join(f"{_coin_name(s)} {'✅' if pct > 0 else '❌'} {pct:+.1f}%" for s, pct in top3)
+        lines += ["", f"Top-3 check (just watching, not used yet): {good}/3 good - {verdict}",
+                  marks, "(% = price vs its own 50-day average)"]
+
     lines.append("")
     total = 0.0
     for name, cash, held, coins in agents:

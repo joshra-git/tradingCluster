@@ -20,6 +20,7 @@ log = logging.getLogger("market_regime")
 
 CRYPTO_ANCHOR = "BTC/USD"
 STOCK_ANCHOR = "SPY"
+TOP3_COINS = ("BTC/USD", "ETH/USD", "XRP/USD")
 
 
 def _sma(values, window):
@@ -105,6 +106,21 @@ def score_from_closes(anchor, anchor_closes, universe_closes):
     components["breadth"] = round(pct * 25)
     components["_breadth_detail"] = f"{above}/{total} above their 50-day average"
     components["_breadth_above"], components["_breadth_total"] = above, total
+
+    # Shadow reading only - NOT part of the score. The owner's alternative
+    # (5 Dec 2026): the 3 biggest coins, each "good" when above its own
+    # 50-day average; 3/3 full size, 2/3 half, 0-1 no buying. Backtested it
+    # beat the Bitcoin anchor on average but only via one window (the Oct-Nov
+    # 2026 crash), so it's shown in the 6-hourly Telegram update to be judged
+    # live before anything switches. XRP stands in for #3 (BNB isn't on Alpaca).
+    top3 = []
+    for sym in TOP3_COINS:
+        c = universe_closes.get(sym) or []
+        avg = _sma(c, 50)
+        if avg:
+            top3.append([sym, round((c[-1] / avg - 1) * 100, 1)])
+    if top3:
+        components["_top3"] = top3
 
     if len(anchor_closes) >= 21:
         change = (anchor_closes[-1] - anchor_closes[-21]) / anchor_closes[-21] * 100
