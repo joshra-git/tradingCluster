@@ -447,7 +447,19 @@ def heartbeat():
     # hour, and Claude dutifully chose a buy each time for the brake to reject.
     if think and not can_act and not holdings:
         think = False
-    if exposure <= 0 and not think:
+    # Owner's call (5 Dec 2026): while the brake says risk-off, no AI calls at
+    # all - even with coins held. Nothing new can be bought, and selling is
+    # covered without the AI (trailing stop, take-profit and give-back guard
+    # run every 60s in enforce_exits). What's given up is Claude choosing to
+    # sell early on its own judgement. The agent still heartbeats (free) at
+    # the holding cadence, so it resumes within one interval of the lift.
+    brake_pause = exposure <= 0 and cfg.get("pause_ai_while_brake_on", True)
+    if brake_pause:
+        think = False
+        interval = cfg["cycle_holding_seconds"]
+        why = (f"market regime is {regime_label} - no AI calls until the brake lifts; "
+               f"safety nets still watch anything held")
+    elif exposure <= 0 and not think:
         why = f"market regime is {regime_label} - not opening new positions"
     elif cost_breaker and not think:
         why = "Claude spend has outrun trading profit this week - not opening new positions"

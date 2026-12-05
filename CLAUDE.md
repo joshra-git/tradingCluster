@@ -379,6 +379,14 @@ can sell a good gain and move the money on (competition); it still only
 *calls Claude* when `_worth_asking()` sees a change. An agent that can't buy
 (brake, cost breaker, no cash) **and holds nothing** doesn't think at all -
 it used to ask Claude hourly, Claude chose a buy, the brake rejected it.
+**While the brake reads risk-off, no agent thinks at all, holdings or not**
+(`pause_ai_while_brake_on`, default true, owner's call 5 Dec 2026): selling is
+covered without the AI by `enforce_exits()`, so the only thing given up is
+Claude choosing to sell early. Agents keep heartbeating (free) every
+`cycle_holding_seconds` and resume normal pacing within one interval of the
+brake lifting. Before this, an agent holding coins through risk-off still
+asked every 15 min (~3-4 calls/hour), and Claude sometimes proposed buys the
+brake then rejected.
 Market shut (stocks only now) = zero calls.
 
 **Before a hunting cycle even calls Claude, `agent.py`'s `_worth_asking()`

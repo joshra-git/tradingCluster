@@ -155,6 +155,9 @@ DEFAULTS = {
     # Telegram update on the market brake every N hours (0 = off), at fixed
     # Brisbane times: 6 -> midnight, 6am, noon, 6pm. Owner's request, 5 Dec 2026.
     "brake_update_every_hours": 6,
+    # While the brake reads risk-off, make no AI calls at all, even with coins
+    # held (exits don't need the AI). Owner's call, 5 Dec 2026.
+    "pause_ai_while_brake_on": True,
     "regime_risk_on_threshold": 70,     # at or above: full size
     "regime_risk_off_threshold": 40,    # below: no new positions
     "regime_neutral_multiplier": 0.5,   # between the two: half size
