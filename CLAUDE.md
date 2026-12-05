@@ -486,6 +486,14 @@ token must never be able to break a trade or crash the Controller.
   and for automatic exits a few-word cause from `_SHORT_CAUSE` (a categorical
   match on the reason prefix, not a re-derivation of the numbers — so the
   message can't say something different from what actually happened).
+- **Market brake update** (owner's request, 5 Dec 2026) - `brake_update()`
+  every `brake_update_every_hours` (6; 0 = off) at fixed Brisbane times
+  (midnight, 6am, noon, 6pm): score vs the 40 needed, change since the last
+  update, the four checks in plain numbers (`market_regime` now stores
+  `_200d_pct`, `_50d_pct`, `_breadth_above`, `_momentum_pct` etc. as unscored
+  `_` keys), and each agent's cash/coins. Reads the stored hourly reading - no
+  new fetches. `misfire_grace_time=3600` so a computer that slept through the
+  send time still gets it on wake. Skipped while the brake is switched off.
 - **Daily summary** — a cron job (`daily_summary()`) timed to
   `crypto_active_end_hour`/`crypto_timezone`, framed around the last 24 hours:
   one-line total + 24h change, buys/sells with realised P&L, one line per

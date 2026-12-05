@@ -895,6 +895,19 @@ def nonexecutable_symbols(hours=24, min_failures=2):
         return {r[0] for r in cur.fetchall()}
 
 
+def regime_hours_ago(asset_class, hours):
+    """The reading closest to (at or before) `hours` ago - for "6 hours ago it
+    was X" in the brake update. None if there's nothing that old."""
+    with get_conn() as conn:
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute("""
+            SELECT * FROM market_regime
+            WHERE asset_class = %s AND computed_at <= now() - make_interval(hours => %s)
+            ORDER BY computed_at DESC LIMIT 1
+        """, (asset_class, hours))
+        return cur.fetchone()
+
+
 def brake_lifted_at(asset_class):
     """When the market brake last came good: the first genuine neutral or
     risk-on reading after the most recent risk-off one ('unknown' - a failed

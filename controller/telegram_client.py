@@ -338,6 +338,64 @@ def notify_daily_summary(total_now, total_24h_ago, buys, sells, realised_pnl_24h
     _send("\n".join(lines))
 
 
+def notify_brake_update(score, regime, components, prev_score, hours,
+                        risk_off_below, risk_on_from, agents):
+    """Every few hours (owner's request, 5 Dec 2026): where the market brake
+    stands, what each of its four checks says, and where the money is.
+    agents: [(name, cash, held_value, [coin, ...]), ...]"""
+    if regime == "risk-off":
+        head = (f"\U0001F6D1 <b>Market brake: ON</b> - {int(score)}/100. "
+                f"Not buying anything new until it reaches {risk_off_below}.")
+    elif regime == "neutral":
+        head = (f"\U0001F7E1 <b>Market brake: easing</b> - {int(score)}/100. "
+                f"Buying at half size ({risk_on_from}+ = full size).")
+    elif regime == "risk-on":
+        head = f"\U0001F7E2 <b>Market brake: OFF</b> - {int(score)}/100. Buying at full size."
+    else:
+        head = f"\u2754 <b>Market brake: no reading</b> - couldn't get prices; buying as normal."
+    lines = [head]
+    if prev_score is not None:
+        diff = int(score) - int(prev_score)
+        change = "no change" if diff == 0 else f"{'up' if diff > 0 else 'down'} {abs(diff)}"
+        lines.append(f"{hours} hours ago: {int(prev_score)}/100 ({change}).")
+
+    def vs_avg(pct, rising):
+        if pct is None:
+            return None
+        side = "above" if pct >= 0 else "below"
+        return f"{abs(pct):.1f}% {side} it, and that average is {'rising' if rising else 'falling'}"
+
+    c = components or {}
+    checks = [
+        ("anchor_vs_200d", "Bitcoin vs its 200-day average", vs_avg(c.get("_200d_pct"), c.get("_200d_rising"))),
+        ("anchor_vs_50d", "Bitcoin vs its 50-day average", vs_avg(c.get("_50d_pct"), c.get("_50d_rising"))),
+        ("breadth", "Coins above their own 50-day average",
+         f"{c['_breadth_above']} of {c['_breadth_total']}" if "_breadth_total" in c else None),
+        ("momentum_20d", "Bitcoin over the last 20 days",
+         f"{c['_momentum_pct']:+.1f}%" if "_momentum_pct" in c else None),
+    ]
+    if any(key in c for key, _, _ in checks):
+        lines += ["", "What the brake checks (each is worth up to 25 points):"]
+        for key, label, detail in checks:
+            if key not in c:
+                continue
+            pts = int(c[key])
+            mark = "\u2705" if pts >= 20 else "\u2796" if pts > 0 else "\u274C"
+            lines.append(f"{mark} {label}: {detail or 'n/a'} ({pts} pts)")
+
+    lines.append("")
+    total = 0.0
+    for name, cash, held, coins in agents:
+        total += cash + held
+        what = (f"${cash:,.2f} cash + ${held:,.2f} in {', '.join(_coin_name(c) for c in coins)}"
+                if coins else f"${cash:,.2f}, all cash")
+        lines.append(f"\U0001F4B0 {_esc(name)}: {what}")
+    lines.append(f"Total: ${total:,.2f}")
+    if any(coins for *_, coins in agents):
+        lines.append("Safety nets are still watching everything held.")
+    _send("\n".join(lines))
+
+
 def notify_brake_lifted(score, regime, cleared):
     """The market brake has come good: buying is allowed again, and every coin
     the safety net sold during the slide gets a fresh look."""

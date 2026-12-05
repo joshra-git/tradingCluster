@@ -1276,6 +1276,37 @@ def score_competition():
         db.set_competition_baseline(a["name"], agent_total_value(a))
 
 
+def brake_update():
+    """Every few hours: where the market brake stands and where the money is
+    (owner's request - "nothing has happened" is easier to sit through when
+    you can see why). Reads the stored hourly reading; makes no new fetches."""
+    cfg = tier_config.load()
+    if not cfg.get("regime_filter_enabled", True):
+        return
+    hours = int(cfg.get("brake_update_every_hours", 6))
+    try:
+        for ac in tier_config.enabled_asset_classes(cfg):
+            row = db.latest_regime(ac)
+            if not row:
+                continue
+            prev = db.regime_hours_ago(ac, hours)
+            agents = []
+            open_pos = db.list_open_positions()
+            for a in db.list_active_agents():
+                if db.agent_asset_class(a) != ac:
+                    continue
+                coins = sorted(p["symbol"] for p in open_pos if p["agent_name"] == a["name"])
+                agents.append((a["name"], float(a["current_balance"]),
+                               float(db.agent_position_value(a["id"]) or 0), coins))
+            telegram_client.notify_brake_update(
+                row["score"], row["regime"], row["components"] or {},
+                prev["score"] if prev else None, hours,
+                cfg.get("regime_risk_off_threshold", 40), cfg.get("regime_risk_on_threshold", 70),
+                agents)
+    except Exception as e:
+        log.error(f"brake update failed: {e}")
+
+
 def daily_summary():
     """Fires once a day via a cron job, timed to the owner's own active-hours
     config rather than a fixed clock time."""
@@ -1426,6 +1457,13 @@ if __name__ == "__main__":
     # wrapping up rather than at an arbitrary clock time.
     scheduler.add_job(daily_summary, "cron", hour=cfg["crypto_active_end_hour"], minute=0,
                        timezone=cfg["crypto_timezone"])
+    # Market-brake update every few hours at fixed Brisbane times. A grace
+    # window so a computer that was asleep at send time still gets it on wake
+    # (APScheduler's default is 1 second, i.e. silently skipped).
+    every = int(cfg.get("brake_update_every_hours", 6))
+    if every > 0:
+        scheduler.add_job(brake_update, "cron", hour=f"*/{every}", minute=0,
+                           timezone=cfg["crypto_timezone"], misfire_grace_time=3600, coalesce=True)
     # Long-polls Telegram for commands. Interval must leave real margin over
     # the long-poll timeout inside get_updates() (8s) - a normal call can
     # legitimately take close to that long even with nothing wrong, and a

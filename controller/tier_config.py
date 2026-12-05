@@ -152,6 +152,9 @@ DEFAULTS = {
     # existing stop-losses keep running regardless.
     "regime_filter_enabled": True,
     "regime_refresh_seconds": 3600,
+    # Telegram update on the market brake every N hours (0 = off), at fixed
+    # Brisbane times: 6 -> midnight, 6am, noon, 6pm. Owner's request, 5 Dec 2026.
+    "brake_update_every_hours": 6,
     "regime_risk_on_threshold": 70,     # at or above: full size
     "regime_risk_off_threshold": 40,    # below: no new positions
     "regime_neutral_multiplier": 0.5,   # between the two: half size

@@ -80,11 +80,17 @@ def score_from_closes(anchor, anchor_closes, universe_closes):
     sma200_prev = _sma(anchor_closes[:-20], 200) if len(anchor_closes) >= 220 else None
     rising200 = (sma200 is not None and sma200_prev is not None and sma200 > sma200_prev)
     components["anchor_vs_200d"] = _score_vs_average(price, sma200, rising200)
+    if sma200:  # plain numbers for the Telegram brake update; "_" keys aren't scored
+        components["_200d_pct"] = round((price / sma200 - 1) * 100, 1)
+        components["_200d_rising"] = rising200
 
     sma50 = _sma(anchor_closes, 50)
     sma50_prev = _sma(anchor_closes[:-10], 50) if len(anchor_closes) >= 60 else None
     rising50 = (sma50 is not None and sma50_prev is not None and sma50 > sma50_prev)
     components["anchor_vs_50d"] = _score_vs_average(price, sma50, rising50)
+    if sma50:
+        components["_50d_pct"] = round((price / sma50 - 1) * 100, 1)
+        components["_50d_rising"] = rising50
 
     # Breadth: an anchor holding up while everything else falls is a narrow,
     # fragile market. The anchor alone cannot show that.
@@ -98,11 +104,13 @@ def score_from_closes(anchor, anchor_closes, universe_closes):
     pct = (above / total) if total else 0.5
     components["breadth"] = round(pct * 25)
     components["_breadth_detail"] = f"{above}/{total} above their 50-day average"
+    components["_breadth_above"], components["_breadth_total"] = above, total
 
     if len(anchor_closes) >= 21:
         change = (anchor_closes[-1] - anchor_closes[-21]) / anchor_closes[-21] * 100
         components["momentum_20d"] = 25 if change > 10 else 18 if change > 0 else 8 if change > -10 else 0
         components["_momentum_detail"] = f"{anchor} {change:+.1f}% over 20 days"
+        components["_momentum_pct"] = round(change, 1)
     else:
         components["momentum_20d"] = 12
 
