@@ -339,7 +339,8 @@ def notify_daily_summary(total_now, total_24h_ago, buys, sells, realised_pnl_24h
 
 
 def notify_brake_update(score, regime, components, prev_score, hours,
-                        risk_off_below, risk_on_from, agents):
+                        risk_off_below, risk_on_from, agents,
+                        stock_score=None, stock_regime=None, park_symbol="BOXX"):
     """Every few hours (owner's request, 5 Dec 2026): where the market brake
     stands, what each of its four checks says, and where the money is.
     agents: [(name, cash, held_value, [coin, ...]), ...]"""
@@ -392,6 +393,24 @@ def notify_brake_update(score, regime, components, prev_score, hours,
         lines += ["", f"Top-3 check (just watching, not used yet): {good}/3 good - {verdict}",
                   marks, "(% = price vs its own 50-day average)"]
 
+    # The stocks fallback (Dec 2026): while crypto's brake is on, the agents
+    # buy US shares instead - if the stock market's own brake allows it.
+    if stock_regime is not None:
+        if regime != "risk-off":
+            stock_line = "not needed - the agents are buying crypto."
+        elif stock_regime == "risk-off":
+            stock_line = (f"\U0001F6D1 ON too ({int(stock_score)}/100, {risk_off_below} needed), so no shares "
+                          f"either - spare cash is parked in {park_symbol}, a cash fund that earns interest "
+                          f"(it can only be bought or sold while the US market is open, "
+                          f"12:30am-7am Brisbane).")
+        elif stock_regime == "neutral":
+            stock_line = f"\U0001F7E1 easing ({int(stock_score)}/100) - buying US shares at half size instead."
+        elif stock_regime == "risk-on":
+            stock_line = f"\U0001F7E2 OFF ({int(stock_score)}/100) - buying US shares at full size instead."
+        else:
+            stock_line = "no reading right now."
+        lines += ["", f"\U0001F4C8 Stock market brake: {stock_line}"]
+
     lines.append("")
     total = 0.0
     for name, cash, held, coins in agents:
@@ -400,9 +419,26 @@ def notify_brake_update(score, regime, components, prev_score, hours,
                 if coins else f"${cash:,.2f}, all cash")
         lines.append(f"\U0001F4B0 {_esc(name)}: {what}")
     lines.append(f"Total: ${total:,.2f}")
-    if any(coins for *_, coins in agents):
+    if any(c != park_symbol for *_, coins in agents for c in coins):
         lines.append("Safety nets are still watching everything held.")
+    if any(park_symbol in coins for *_, coins in agents):
+        lines.append(f"{_esc(park_symbol)} is the parked cash - sold automatically when either brake lifts.")
     _send("\n".join(lines))
+
+
+def notify_park(agent_name, side, amount, balance_after, entry_price=None, qty=None, price=None):
+    """Idle cash moved into, or back out of, the cash fund (both brakes on)."""
+    name = _esc(agent_name)
+    if side == "buy":
+        _send(f"\U0001F17F <b>{name} parked ${amount:,.2f}</b> in the cash fund while both market "
+              f"brakes are on - it earns interest until either brake lifts.")
+        return
+    gain = ""
+    if entry_price and qty and price:
+        pnl = (price - entry_price) * qty
+        gain = f" ({'+' if pnl >= 0 else '-'}${abs(pnl):,.2f} while parked)"
+    _send(f"\u25B6\uFE0F <b>{name} unparked ${amount:,.2f}</b>{gain} - a market brake has lifted, "
+          f"so the cash is free to trade again. Cash now ${balance_after:,.2f}.")
 
 
 def notify_brake_lifted(score, regime, cleared):

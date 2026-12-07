@@ -75,4 +75,10 @@ data:
     regime_filter_enabled: true
     # After a safety net sells a coin, that agent can't buy it back for 24h.
     stop_out_cooldown_hours: 24
+    # While the crypto brake is on, crypto agents buy S&P 100 shares instead
+    # (obeying the stock brake). While BOTH brakes are on, idle cash is parked
+    # in BOXX (a cash fund) during US hours and sold when either brake lifts.
+    stocks_fallback_enabled: true
+    park_idle_cash_enabled: true
+    park_symbol: BOXX
 

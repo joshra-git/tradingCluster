@@ -76,6 +76,28 @@ def cooling_off_symbols(agent_id, asset_class, cfg):
     return db.recent_stop_out_symbols(agent_id, hours, cleared_since=lifted)
 
 
+def symbol_asset_class(symbol):
+    """Which market a SYMBOL belongs to - crypto pairs always carry a slash
+    ("BTC/USD"), shares never do. Positions, fills and exits go by this, not
+    by the agent's home market, because since the stocks fallback a crypto
+    agent can hold shares (and keeps them after switching back)."""
+    return "crypto" if "/" in symbol else "stocks"
+
+
+def active_asset_class(agent, cfg):
+    """The market this agent BUYS in right now. Crypto agents switch to US
+    shares while the crypto brake reads risk-off (owner's design, Dec 2026) -
+    a genuine risk-off reading only; a failed read ("unknown") keeps them on
+    crypto. They switch back the moment it lifts: crypto is the priority."""
+    home = db.agent_asset_class(agent)
+    if (home == "crypto" and cfg.get("stocks_fallback_enabled", True)
+            and cfg.get("regime_filter_enabled", True)):
+        row = db.latest_regime("crypto")
+        if row and row["regime"] == "risk-off":
+            return "stocks"
+    return home
+
+
 @app.route("/propose", methods=["POST"])
 def propose():
     body = request.get_json(force=True)
@@ -90,8 +112,23 @@ def propose():
     cfg = {**cfg, "max_position_pct": agent_position_pct(agent_name, cfg)}
 
     # attach a reference price so the risk layer can size the position correctly
-    asset_class = db.agent_asset_class(agent)
+    asset_class = symbol_asset_class(body["symbol"])
     body["asset_class"] = asset_class
+    park_symbol = cfg.get("park_symbol", "BOXX")
+    if body["symbol"] == park_symbol:
+        return jsonify({"approved": False,
+                        "reason": f"{park_symbol} is the cash fund - the Controller manages it"}), 200
+    if body["side"] == "buy" and asset_class != active_asset_class(agent, cfg):
+        return jsonify({"approved": False,
+                        "reason": f"this agent is buying {active_asset_class(agent, cfg)} right now, "
+                                  f"not {asset_class}"}), 200
+    # A share order outside US hours would sit queued until the open (and be
+    # cancelled as stale long before). Agents only think in stock mode while
+    # the market is open, but one holding shares can try to sell overnight.
+    if asset_class == "stocks" and market_hours.get_market_session() != "open":
+        return jsonify({"approved": False,
+                        "reason": "the US share market is closed - shares can only be traded "
+                                  "while it is open"}), 200
     try:
         ref_price = alpaca_client.price_for(body["symbol"], asset_class)
     except Exception as e:
@@ -102,7 +139,9 @@ def propose():
         body["held_value_in_symbol"] = float(held["qty"]) * ref_price if held else 0.0
 
     todays_pnl = db.todays_trade_pnl(agent["id"])
-    account_day_trades = db.account_day_trade_count(days=5)
+    # Only matters for shares (risk.py skips it for crypto). Real stock day
+    # trades only - the old all-trades count is always over 3 with crypto.
+    account_day_trades = db.stock_day_trade_count() if asset_class == "stocks" else 0
 
     # Until a fill is confirmed the ledger balance still counts money that is
     # already committed, so a second buy could spend it twice - this is exactly
@@ -240,11 +279,14 @@ def screen():
     if agent_name:
         agent = db.get_agent(agent_name)
         if agent:
-            asset_class = db.agent_asset_class(agent)
+            asset_class = active_asset_class(agent, cfg)
             style = db.agent_style(agent)
 
     try:
-        if asset_class == "crypto" and style in ("dip", "dip_anytime"):
+        if asset_class == "stocks" and style in ("dip", "dip_anytime"):
+            # The stocks fallback: same dip rule, S&P 100 shares.
+            shortlist = safe_universe.screen_dips(cfg, require_bounce=(style == "dip"))
+        elif asset_class == "crypto" and style in ("dip", "dip_anytime"):
             shortlist = major_coins.screen_dips(cfg, require_bounce=(style == "dip"))
         elif asset_class == "crypto" and cfg.get("crypto_universe_mode", "major") == "major":
             shortlist = major_coins.screen(
@@ -383,21 +425,24 @@ def heartbeat():
     used = db.calls_today()
     budget = cfg["daily_call_budget"]
 
-    asset_class = db.agent_asset_class(agent)
+    asset_class = active_asset_class(agent, cfg)
     session = market_hours.session_for(asset_class, cfg)
     holding = db.agent_has_position(agent["id"])
+    park_symbol = cfg.get("park_symbol", "BOXX")
 
     # Tell the agent what it already owns. Without this the model decides in a
     # vacuum every cycle - it cannot judge "add to this" vs "diversify into
     # something else", because it has no idea it already holds anything.
+    # The parked cash fund is left out: the Controller manages it, and to the
+    # agent it is just cash that isn't free yet.
     holdings = []
     for pos in db.list_open_positions():
-        if pos["agent_name"] != agent_name:
+        if pos["agent_name"] != agent_name or pos["symbol"] == park_symbol:
             continue
         entry = float(pos["avg_entry_price"] or 0)
         qty = float(pos["qty"])
         try:
-            now_price = alpaca_client.price_for(pos["symbol"], asset_class)
+            now_price = alpaca_client.price_for(pos["symbol"], symbol_asset_class(pos["symbol"]))
         except Exception:
             now_price = entry
         holdings.append({
@@ -475,6 +520,7 @@ def heartbeat():
         "idle_reason": why,
         "deployable": round(deployable, 2),
         "asset_class": asset_class,
+        "home_asset_class": db.agent_asset_class(agent),
         "style": db.agent_style(agent),
         "competition": competition_standing(agent_name, cfg),
         "market_session": session,
@@ -591,7 +637,7 @@ def sync_orders():
             filled_at=datetime.now(timezone.utc),
         )
         balance_before = float(agent["current_balance"])
-        cash_delta, pos_qty, pos_price = fill_effect(t["side"], qty, price, db.agent_asset_class(agent), cfg)
+        cash_delta, pos_qty, pos_price = fill_effect(t["side"], qty, price, symbol_asset_class(t["symbol"]), cfg)
         new_balance = balance_before + cash_delta
         entry_price = None
         if t["side"] == "sell":
@@ -604,13 +650,16 @@ def sync_orders():
         )
         log.info(f"order sync: {t['agent_name']} {t['side']} {qty} {t['symbol']} "
                  f"filled at ${price:,.4f} - balance now ${new_balance:,.2f}")
-        if t["side"] == "buy":
+        if t["symbol"] == cfg.get("park_symbol", "BOXX"):
+            telegram_client.notify_park(t["agent_name"], t["side"], abs(cash_delta), new_balance,
+                                        entry_price=entry_price, qty=qty, price=pos_price)
+        elif t["side"] == "buy":
             telegram_client.notify_buy(t["agent_name"], t["symbol"], qty, price,
                                         balance_before, new_balance,
                                         stop_loss_pct=float(t["stop_loss_pct"]) if t["stop_loss_pct"] else None,
                                         reasoning=t.get("reasoning"),
                                         fee_pct=cfg.get("crypto_fee_pct", 0.25)
-                                        if db.agent_asset_class(agent) == "crypto" else 0)
+                                        if symbol_asset_class(t["symbol"]) == "crypto" else 0)
         else:
             telegram_client.notify_sell(t["agent_name"], t["symbol"], qty, pos_price, entry_price,
                                          new_balance, is_auto_exit=False,
@@ -745,6 +794,8 @@ def enforce_exits():
     the mechanical rules always fire."""
     cfg = tier_config.load()
     take_profit_pct = cfg["take_profit_pct"]
+    park_symbol = cfg.get("park_symbol", "BOXX")
+    us_open = market_hours.get_market_session() == "open"
 
     broker_prices = alpaca_client.broker_position_prices()
     broker_qtys = alpaca_client.broker_position_qtys()
@@ -780,7 +831,7 @@ def enforce_exits():
             continue
 
         agent_row = db.get_agent(pos["agent_name"])
-        pos_asset_class = db.agent_asset_class(agent_row) if agent_row else "stocks"
+        pos_asset_class = symbol_asset_class(symbol)
 
         qty = _reconcile_position_qty(pos, agent_row, pos_asset_class, broker_qtys)
         if qty is None:
@@ -799,6 +850,12 @@ def enforce_exits():
             price = _crypto_exit_price(symbol, crypto_bids.get(symbol), price, cfg)
 
         db.update_position_price(pos["agent_id"], symbol, price)
+        # The parked cash fund has no stop or target - manage_parked_cash()
+        # sells it when a brake lifts. And shares are only judged while the
+        # US market is open: an after-hours print is thin and can't be sold
+        # into anyway (the order would just queue for the open).
+        if symbol == park_symbol or (pos_asset_class == "stocks" and not us_open):
+            continue
         change_pct = (price - entry) / entry * 100
         # Crypto moves far harder than stocks, so an 8% stop there would fire on
         # ordinary noise. Its thresholds are configured separately.
@@ -850,7 +907,11 @@ def enforce_exits():
         client_order_id = f"exit-{pos['agent_name']}-{uuid.uuid4()}"
         agent = db.get_agent(pos["agent_name"])
         try:
-            sell_qty = qty if pos_asset_class == "crypto" else int(qty)
+            # Fractional shares exist now (S&P 100 fallback) - int() would
+            # leave the fraction behind, or sell nothing at all on 0.4 shares.
+            sell_qty = qty if pos_asset_class == "crypto" or qty != int(qty) else int(qty)
+            if pos_asset_class != "crypto" and sell_qty != int(sell_qty):
+                sell_qty = risk._floor6(sell_qty)
             result = alpaca_client.submit_market_order(
                 symbol=symbol, side="sell", qty=sell_qty,
                 client_order_id=client_order_id, asset_class=pos_asset_class
@@ -879,6 +940,76 @@ def enforce_exits():
             telegram_client.notify_sell(pos["agent_name"], symbol, sell_qty, pos_price, entry,
                                          new_balance, is_auto_exit=True,
                                          opened_at=pos["opened_at"], cause_reason=reason)
+
+
+def manage_parked_cash():
+    """Owner's rule (7 Dec 2026): while BOTH brakes are on (crypto and stocks),
+    money that can't be used is parked in a cash-like fund instead of sitting
+    idle, and sold as soon as either brake lifts so it can trade again.
+
+    Deterministic, no AI. Only during US market hours (it's a US-listed fund).
+    Orders go in as 'accepted' and sync_orders() books the fills, the same as
+    any other order. Lifting needs a GENUINE neutral/risk-on reading - a
+    failed read ('unknown') doesn't count - and a fund bought today (New York
+    date) is kept until tomorrow, since selling it would be a day trade.
+    The flip side: if crypto's brake lifts while the US market is shut, the
+    parked cash only frees up at the next US open."""
+    cfg = tier_config.load()
+    sym = cfg.get("park_symbol", "BOXX")
+    if market_hours.get_market_session() != "open":
+        return
+    enabled = (cfg.get("park_idle_cash_enabled", True) and cfg.get("regime_filter_enabled", True)
+               and cfg.get("stocks_fallback_enabled", True))
+    readings = [db.latest_regime(ac) for ac in ("crypto", "stocks")]
+    both_off = all(r and r["regime"] == "risk-off" for r in readings)
+    lifted = any(r and r["regime"] in ("neutral", "risk-on") for r in readings)
+
+    in_flight = {t["agent_name"] for t in db.pending_orders() if t["symbol"] == sym}
+    price = None
+    for a in db.list_active_agents():
+        if a["name"] in in_flight:
+            continue
+        pos = db.get_position(a["id"], sym)
+        held = float(pos["qty"]) if pos else 0.0
+        if held > 0 and (lifted or not enabled):
+            if db.bought_today_ny(a["id"], sym):
+                continue
+            side, qty, est = "sell", risk._floor6(held), None
+            reason = "Automatic exit by Controller - unpark: a market brake has lifted, freeing the cash"
+        elif enabled and both_off:
+            spendable = float(a["current_balance"]) - db.agent_pending_buy_value(a["id"])
+            if spendable < cfg.get("park_min_usd", 50):
+                continue
+            if price is None:
+                try:
+                    price = alpaca_client.get_latest_price(sym)
+                except Exception as e:
+                    log.error(f"cash parking: could not price {sym}: {e}")
+                    return
+            # Keep ~0.5% back so a slightly higher fill can't overdraw the agent.
+            qty = risk._floor6(spendable * 0.995 / price)
+            if qty <= 0:
+                continue
+            side, est = "buy", qty * price
+            reason = f"Parked idle cash in {sym} (cash fund) - both market brakes are on"
+        else:
+            continue
+
+        client_order_id = f"park-{a['name']}-{uuid.uuid4()}"
+        db.record_trade(agent_id=a["id"], client_order_id=client_order_id, symbol=sym,
+                        side=side, qty=qty, stop_loss_pct=None, reasoning=reason,
+                        status="accepted", est_cost=est)
+        try:
+            result = alpaca_client.submit_market_order(symbol=sym, side=side, qty=qty,
+                                                       client_order_id=client_order_id,
+                                                       asset_class="stocks")
+        except Exception as e:
+            db.update_trade_status(client_order_id, "failed", reject_reason=str(e))
+            log.error(f"cash parking: {side} {sym} for {a['name']} failed: {e}")
+            continue
+        # Left 'accepted' even if it filled instantly: sync_orders() books it.
+        db.update_trade_status(client_order_id, "accepted", alpaca_order_id=result["alpaca_order_id"])
+        log.info(f"cash parking: {a['name']} {side} {qty} {sym} ({reason})")
 
 
 def reconcile():
@@ -1117,13 +1248,22 @@ def sync_api_costs():
                  f"(${total * rate:.2f} AUD at {rate:.4f})")
 
 
+def regime_asset_classes(cfg):
+    """Markets whose brake is scored hourly: the enabled ones, plus stocks
+    whenever crypto agents may fall back to shares."""
+    classes = tier_config.enabled_asset_classes(cfg)
+    if "crypto" in classes and "stocks" not in classes and cfg.get("stocks_fallback_enabled", True):
+        classes = classes + ["stocks"]
+    return classes
+
+
 def refresh_regime():
     """Scores the broad market so agents can size down (or stop) when the tide
     turns. Pure arithmetic on bars we already fetch - no model calls, no extra
     API keys. Failure here is non-fatal: no reading means no opinion, and the
     system trades as it would have anyway."""
     cfg = tier_config.load()
-    for ac in tier_config.enabled_asset_classes(cfg):
+    for ac in regime_asset_classes(cfg):
         try:
             r = market_regime.compute(ac)
             # A lift is defined in one place (db.brake_lifted_at) so the
@@ -1136,10 +1276,10 @@ def refresh_regime():
             cooling = {}
             if brake_was_on:
                 for a in db.list_active_agents():
-                    if db.agent_asset_class(a) == ac:
-                        syms = cooling_off_symbols(a["id"], ac, cfg)
-                        if syms:
-                            cooling[a["name"]] = sorted(syms)
+                    syms = {x for x in cooling_off_symbols(a["id"], ac, cfg)
+                            if symbol_asset_class(x) == ac}
+                    if syms:
+                        cooling[a["name"]] = sorted(syms)
             db.record_regime(ac, r["score"], r["regime"], r["components"])
             if brake_was_on and db.brake_lifted_at(ac) is not None:
                 log.info(f"market brake lifted [{ac}]: {r['regime']} - cool-downs cleared: {cooling}")
@@ -1183,6 +1323,8 @@ def _status_snapshot():
     realised_pnl_24h = db.realised_pnl_since(24)
 
     asset_classes = {db.agent_asset_class(a) for a in agents}
+    if "crypto" in asset_classes and tier_config.load().get("stocks_fallback_enabled", True):
+        asset_classes.add("stocks")
     regime_lines = []
     # Only mention the market brake when it's actually switched on - its
     # "not buying anything new" note is false while it's off.
@@ -1310,11 +1452,17 @@ def brake_update():
                 coins = sorted(p["symbol"] for p in open_pos if p["agent_name"] == a["name"])
                 agents.append((a["name"], float(a["current_balance"]),
                                float(db.agent_position_value(a["id"]) or 0), coins))
+            stock_row = (db.latest_regime("stocks")
+                         if ac == "crypto" and "stocks" in regime_asset_classes(cfg)
+                         and not cfg["stocks_enabled"] else None)
             telegram_client.notify_brake_update(
                 row["score"], row["regime"], row["components"] or {},
                 prev["score"] if prev else None, hours,
                 cfg.get("regime_risk_off_threshold", 40), cfg.get("regime_risk_on_threshold", 70),
-                agents)
+                agents,
+                stock_score=stock_row["score"] if stock_row else None,
+                stock_regime=stock_row["regime"] if stock_row else None,
+                park_symbol=cfg.get("park_symbol", "BOXX"))
     except Exception as e:
         log.error(f"brake update failed: {e}")
 
@@ -1348,6 +1496,8 @@ def _live_status_snapshot():
     total_at_start = db.equity_total_at_earliest()
 
     asset_classes = {db.agent_asset_class(a) for a in agents}
+    if "crypto" in asset_classes and tier_config.load().get("stocks_fallback_enabled", True):
+        asset_classes.add("stocks")
     regime_lines = []
     # Only mention the market brake when it's actually switched on - its
     # "not buying anything new" note is false while it's off.
@@ -1358,12 +1508,12 @@ def _live_status_snapshot():
 
     agents_data = []
     for a in agents:
-        pos_asset_class = db.agent_asset_class(a)
         agent_positions = []
         invested = 0.0
         for p in positions:
             if p["agent_name"] != a["name"]:
                 continue
+            pos_asset_class = symbol_asset_class(p["symbol"])
             entry = float(p["avg_entry_price"] or 0)
             last = float(p["last_price"] or entry)
             qty = float(p["qty"])
@@ -1458,6 +1608,8 @@ if __name__ == "__main__":
     scheduler.add_job(reconcile, "interval", seconds=cfg["reconcile_interval_seconds"])
     scheduler.add_job(enforce_exits, "interval", seconds=cfg["exit_check_interval_seconds"],
                        next_run_time=right_now)
+    # Every 5 min: park idle cash while both brakes are on, unpark when one lifts.
+    scheduler.add_job(manage_parked_cash, "interval", seconds=300, coalesce=True, max_instances=1)
     scheduler.add_job(refresh_regime, "interval", seconds=cfg["regime_refresh_seconds"],
                        next_run_time=right_now)
     scheduler.add_job(sync_api_costs, "interval", seconds=cfg["cost_sync_interval_seconds"],

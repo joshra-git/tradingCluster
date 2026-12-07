@@ -178,6 +178,44 @@ Python on the ledger - no model calls.
   trimmed to fit or refused. Added because `max_position_pct` caps each order,
   not the total, and agent-001 had built 85% of its money into BCH.
 
+### Stocks fallback and cash parking (added 7 Dec 2026, owner's design)
+
+Crypto is the priority; shares fill in while crypto is bad.
+- **Switching:** `app.active_asset_class()` - a crypto agent *buys* US shares
+  while the latest crypto brake reading is a genuine `risk-off` (a failed
+  read keeps it on crypto), and switches back the moment it lifts. Its home
+  class in `strategy` never changes. Shares already held are **kept** after
+  switching back (owner's choice) until their exits or Claude sell them.
+- **Everything about a holding goes by its symbol, not the agent:**
+  `app.symbol_asset_class()` ("/" = crypto). Fills, fees, exits, `/status`.
+- **Universe:** `safe_universe.SP100` (~100 biggest US companies; BK isn't on
+  Alpaca), not the movers list. Dip styles use `safe_universe.screen_dips()`:
+  the same pure `rank_by_dip()` fed from daily **closes** (week high = last 6
+  closes, "48h" = last 3). Agent prompts swap coin -> share wording via
+  `agent._for_shares()` (crypto prompts byte-identical, cache kept) plus a
+  note that crypto is paused and shares only trade in US hours.
+- **Obeys the stock brake** (owner's call): the stock regime is scored hourly
+  whenever the fallback is on (`regime_asset_classes()`). Shares get the same
+  exits as coins ($10 take-profit, give-back guard, trailing stop) but are
+  only judged while the US market is open; no fee. Fractional shares
+  (all S&P 100 names are fractionable). `/propose` refuses share orders
+  outside US hours and buys in the non-active market.
+- **Cash parking** (`manage_parked_cash()`, every 5 min, US hours only):
+  while **both** brakes read risk-off, each agent's spare cash (≥ $50, 99.5%
+  of it) buys `park_symbol` (**BOXX**); when either reads neutral/risk-on it is
+  sold. Never sold the same New York day it was bought (day trade). BOXX, not
+  SGOV: Alpaca paper never credits dividends, and SGOV pays its interest as
+  dividends; BOXX grows in price. No stop/target on it; hidden from the
+  agents' holdings; `/propose` refuses it. Telegram: "parked"/"unparked".
+  Catch: if crypto lifts while the US market is shut, parked cash only frees
+  at the next US open (12:30am Brisbane).
+- **PDT:** `db.stock_day_trade_count()` (same-stock buy+sell on one NY day,
+  account-wide) replaced `account_day_trade_count()` for this check - the old
+  one counted every filled trade, crypto included, so it was always ≥3 and
+  would have blocked every share buy. Alpaca's `daytrade_count` is None on
+  paper. Exits aren't PDT-checked; a rejected same-day stock exit retries.
+- The 6-hourly brake update shows the stock brake and what it means.
+
 5. **Risk layer** (`controller/risk.py`) — deterministic vetoes. Claude
    proposes; this decides. **Never put an LLM call in this file.**
 6. **Execution** — Controller submits to Alpaca. Only the Controller ever does.
@@ -826,8 +864,10 @@ sizing bug.
 - **Fresh paper account since 1 Dec 2026** (old one retired; `reset-cluster.sh`
   run), started at $1,213.00 split $606.50 / $606.50. agent-001
   `dip_anytime`, agent-002 `dip`, daily competition running.
-- Trading **crypto only** (`stocks_enabled: false`) from the 25 coins in
-  `controller/major_coins.py`. Flip both `stocks_enabled` and
+- Trading **crypto** (`stocks_enabled: false`) from the 25 coins in
+  `controller/major_coins.py`, **falling back to S&P 100 shares while the
+  crypto brake is on** and parking cash in BOXX when both brakes are on (see
+  "Stocks fallback" above; on 7 Dec 2026 both read risk-off: crypto 0, stocks 28). Flip both `stocks_enabled` and
   `crypto_enabled` true for a 50/50 split across agents.
 - Using **Claude Sonnet 5.5** (`claude-sonnet-5-5`, since 1 Dec 2026) at
   `effort: medium` (`LLM_EFFORT`). Same $2/$10 per Mtok as Sonnet 5, which it

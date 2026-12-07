@@ -158,6 +158,19 @@ DEFAULTS = {
     # While the brake reads risk-off, make no AI calls at all, even with coins
     # held (exits don't need the AI). Owner's call, 5 Dec 2026.
     "pause_ai_while_brake_on": True,
+    # Owner's design (7 Dec 2026): while the CRYPTO brake is on, crypto agents
+    # buy US shares (safe_universe.SP100) instead, obeying the STOCK brake.
+    # Crypto stays the priority - back to coins the moment its brake lifts;
+    # shares already held are kept until their own exits sell them.
+    "stocks_fallback_enabled": True,
+    # ...and while BOTH brakes are on, idle cash is parked in a cash-like fund
+    # during US market hours and sold as soon as either brake lifts. BOXX, not
+    # SGOV: SGOV pays its interest as a monthly dividend, which Alpaca's paper
+    # account never credits; BOXX grows in price instead, so paper shows what
+    # live would earn.
+    "park_idle_cash_enabled": True,
+    "park_symbol": "BOXX",
+    "park_min_usd": 50,
     "regime_risk_on_threshold": 70,     # at or above: full size
     "regime_risk_off_threshold": 40,    # below: no new positions
     "regime_neutral_multiplier": 0.5,   # between the two: half size

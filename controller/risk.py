@@ -43,8 +43,9 @@ def compute_stop(entry, price, qty, hwm, stop_loss_pct_override, pos_asset_class
     # than the entire gain it is nominally protecting. This floor is measured
     # against the PROFIT instead, and only ever raises the sell price - it can
     # never loosen the underlying stop-loss.
+    # Applies to shares too since the stocks fallback (owner's choice, Dec 2026).
     profit_locked = False
-    if pos_asset_class == "crypto" and qty > 0:
+    if qty > 0:
         peak_profit = (hwm - entry) * qty
         if peak_profit >= cfg["crypto_profit_lock_trigger_usd"]:
             keep = peak_profit * (cfg["crypto_profit_keep_pct"] / 100.0)
@@ -61,7 +62,7 @@ def take_profit_price(entry, qty, pos_asset_class, cfg):
     None if that's disabled. Expressed as a price so it composes with the
     same comparison enforce_exits() already makes, and so /status can show
     the actual number to watch for."""
-    if pos_asset_class != "crypto" or qty <= 0:
+    if qty <= 0:  # shares get the same $ target as coins (owner's choice, Dec 2026)
         return None
     target = cfg.get("crypto_take_profit_usd", 0)
     if not target:

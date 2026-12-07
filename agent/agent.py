@@ -12,6 +12,7 @@ rather than a different build.
 import os
 import time
 import json
+import re
 import math
 import logging
 from zoneinfo import ZoneInfo
@@ -275,9 +276,29 @@ STANCE = {
 }
 
 
-def build_playbook(style):
+_CRYPTO_ONLY_LINE = re.compile(
+    r"- Crypto moves much harder than shares, so judge each coin's fall against how far the\n"
+    r"  others on the list have fallen rather than in isolation\.\n")
+
+
+def _for_shares(text):
+    """The dip playbooks are written about coins. In the stocks fallback (crypto
+    agents buying US shares while the crypto brake is on) the judgement is the
+    same, so the wording is swapped rather than keeping a second copy."""
+    text = _CRYPTO_ONLY_LINE.sub(
+        "- Judge each company's fall against how far the others on the list have fallen. A drop\n"
+        "  far bigger than the rest usually means bad news about that one company (such as poor\n"
+        "  results), and those can keep falling.\n", text)
+    text = re.sub(r"\bcoins\b", "shares", text)
+    return re.sub(r"\bcoin\b", "share", text)
+
+
+def build_playbook(style, asset_class="crypto"):
     section, stop = STYLE_GUIDES.get(style, STYLE_GUIDES["momentum"])
     stance = {**_DEFAULT_STANCE, **STANCE.get(style, {})}
+    if asset_class == "stocks" and style in ("dip", "dip_anytime"):
+        section, stop = _for_shares(section), _for_shares(stop)
+        stance = {k: _for_shares(v) for k, v in stance.items()}
     text = PLAYBOOK.replace("{style_section}", section).replace("{stop_guidance}", stop)
     for key, value in stance.items():
         text = text.replace("{" + key + "}", value)
@@ -291,6 +312,15 @@ def get_my_status():
 
 
 def _candidates_intro(status, market_snapshot):
+    text = _candidates_intro_crypto(status, market_snapshot)
+    if status.get("asset_class") == "stocks" and status.get("style") in ("dip", "dip_anytime"):
+        text = (_for_shares(text).replace("2-day", "3-day").replace("this week's high", "the last 6 trading days' high")
+                + "\nThese are shares in some of the biggest US companies (roughly the S&P 100). "
+                  "daily_closes_last_week is each day's closing price, oldest first.")
+    return text
+
+
+def _candidates_intro_crypto(status, market_snapshot):
     n = len(market_snapshot)
     if status.get("style") == "dip_anytime":
         return (f"These are the {n} coins right now that are at least a few percent below this week's high\n"
@@ -353,13 +383,21 @@ def ask_model(status, market_snapshot):
             "a $5 gain banked counts just as much as a $50 one. If one you already own is working "
             "and still looks like the best pick on offer, putting more into it is fine (up to half "
             "your money in any one coin). Everything you add sits under the same safety net, so a "
-            "sharp drop hits the whole amount. Each sell and buy costs about 0.5% in fees, so do "
-            "not swap just for the sake of it."
+            "sharp drop hits the whole amount. Each coin sell and buy costs about 0.5% in fees "
+            "(shares cost almost nothing to trade), so do not swap just for the sake of it."
         )
     else:
         holdings_text = "\n\nYou currently own nothing - all your money is sitting as cash."
 
-    prompt = f"""You are managing a {market} swing-trading position with ${status['current_balance']:.2f} in spare cash.{holdings_text}{_competition_text(status)}
+    fallback = ""
+    if status.get("asset_class") == "stocks" and status.get("home_asset_class") == "crypto":
+        fallback = ("\n\nYou normally trade cryptocurrency, but the crypto market is in a slump bad enough "
+                    "that buying coins is paused. Until it recovers you are buying shares in large US "
+                    "companies instead, using the same approach. Shares can only be traded while the US "
+                    "market is open, and a price can jump overnight past where the safety net would sell, "
+                    "so do not pick anything that already looks shaky. Any coins you still hold are "
+                    "listed below - you may sell them, but cannot buy more until crypto recovers.")
+    prompt = f"""You are managing a {market} swing-trading position with ${status['current_balance']:.2f} in spare cash.{fallback}{holdings_text}{_competition_text(status)}
 {_candidates_intro(status, market_snapshot)}
 Current market snapshot: {json.dumps(market_snapshot)}"""
 
@@ -377,7 +415,7 @@ Current market snapshot: {json.dumps(market_snapshot)}"""
             # 1-hour cache: the playbook (+ tool) is identical on every call, and
             # an agent's calls are often 5-60 min apart, which the default
             # 5-minute cache misses. Measured Nov 2026: ~20% cheaper on this part.
-            system=[{"type": "text", "text": build_playbook(status.get("style", "momentum")),
+            system=[{"type": "text", "text": build_playbook(status.get("style", "momentum"), status.get("asset_class", "crypto")),
                      "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
             tools=[DECISION_TOOL],
             tool_choice={"type": "auto"},

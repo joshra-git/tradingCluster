@@ -60,3 +60,57 @@ def screen(lookback_days=5, top_n=5):
 
     scored.sort(key=lambda x: x[f"{lookback_days}d_change_pct"], reverse=True)
     return {x["symbol"]: x for x in scored[:top_n]}
+
+
+# ---------------------------------------------------------------------------
+# The stocks fallback (owner's design, Dec 2026): while the CRYPTO brake is
+# on, crypto agents buy US shares instead, picking the same way they pick
+# coins (the same dip rule, major_coins.rank_by_dip). Chosen from roughly the
+# S&P 100 - the biggest, most-traded US companies - not from the daily movers
+# list, which is structurally a list of the jumpiest stocks in the market.
+# Checked against Alpaca 7 Dec 2026: all tradable and fractional (BK is not
+# listed, so it is left out). Index funds are deliberately not here - the
+# brake already judges the market as a whole.
+# ---------------------------------------------------------------------------
+SP100 = [
+    "AAPL", "ABBV", "ABT", "ACN", "ADBE", "AIG", "AMD", "AMGN", "AMT", "AMZN",
+    "AVGO", "AXP", "BA", "BAC", "BKNG", "BLK", "BMY", "BRK.B", "C", "CAT",
+    "CHTR", "CL", "CMCSA", "COF", "COP", "COST", "CRM", "CSCO", "CVS", "CVX",
+    "DE", "DHR", "DIS", "DUK", "EMR", "F", "FDX", "GD", "GE", "GILD",
+    "GM", "GOOGL", "GS", "HD", "HON", "IBM", "INTC", "INTU", "ISRG", "JNJ",
+    "JPM", "KO", "LIN", "LLY", "LMT", "LOW", "MA", "MCD", "MDLZ", "MDT",
+    "MET", "META", "MMM", "MO", "MRK", "MS", "MSFT", "NEE", "NFLX", "NKE",
+    "NOW", "NVDA", "ORCL", "PEP", "PFE", "PG", "PLTR", "PM", "PYPL", "QCOM",
+    "RTX", "SBUX", "SCHW", "SO", "SPG", "T", "TGT", "TMO", "TMUS", "TSLA",
+    "TXN", "UBER", "UNH", "UNP", "UPS", "USB", "V", "VZ", "WFC", "WMT", "XOM",
+]
+
+
+def screen_dips(cfg, require_bounce=True):
+    """Stock version of major_coins.screen_dips(): the same pure rank_by_dip()
+    rule, fed from DAILY closes (the backtester's approximation) rather than
+    hourly bars - stocks trade 6.5 hours a day, so "the last 48 hours" of
+    hourly bars would mostly be overnight gaps. Closes only, never highs or
+    lows (bad prints - see CLAUDE.md gotchas).
+
+    week high = highest of the last 6 daily closes (about a week of trading
+    days) and today's price; 2-day high/low = the last 3 closes and today's
+    price."""
+    import major_coins  # local: major_coins imports alpaca_client too
+    bars = alpaca_client.get_batch_bars(SP100, lookback_days=7)
+    levels, closes_by = {}, {}
+    for sym, bs in bars.items():
+        closes = [float(b.close) for b in bs]
+        if len(closes) < 4:
+            continue
+        # Today's (still-forming) daily bar's close IS the latest trade, which
+        # is a better "price now" than IEX's quote (a single venue, often wide).
+        price = closes[-1]
+        levels[sym] = (price, max(closes[-6:]), min(closes[-3:]), max(closes[-3:]))
+        closes_by[sym] = closes
+    ranked = major_coins.rank_by_dip(levels, cfg["dip_min_drop_pct"], cfg["dip_bounce_min_pct"],
+                                     cfg["dip_bounce_max_pct"], cfg["screen_top_n"],
+                                     require_bounce=require_bounce)
+    for sym, info in ranked.items():
+        info["daily_closes_last_week"] = [round(c, 2) for c in closes_by[sym][-6:]]
+    return ranked

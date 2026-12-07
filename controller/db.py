@@ -219,6 +219,45 @@ def account_day_trade_count(days=5):
         return cur.fetchone()[0]
 
 
+def stock_day_trade_count(days=7):
+    """Real US day trades in the last `days` calendar days (5 trading days fit
+    inside 7): a stock bought AND sold on the same New York trading day,
+    account-wide. account_day_trade_count() above counts every filled trade,
+    crypto included - with crypto agents trading daily it is always over the
+    limit of 3, which would block every stock buy. Alpaca's own
+    account.daytrade_count is None on paper, hence this."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT COUNT(*) FROM (
+                 SELECT symbol, (filled_at AT TIME ZONE 'America/New_York')::date AS d
+                 FROM trades
+                 WHERE status = 'filled' AND symbol NOT LIKE '%%/%%'
+                   AND filled_at >= now() - make_interval(days => %s)
+                 GROUP BY symbol, d
+                 HAVING bool_or(side = 'buy') AND bool_or(side = 'sell')) x""",
+            (days,),
+        )
+        return cur.fetchone()[0]
+
+
+def bought_today_ny(agent_id, symbol):
+    """Did this agent buy this stock today (New York date)? Selling it again
+    today would be a day trade."""
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT 1 FROM trades
+               WHERE agent_id = %s AND symbol = %s AND side = 'buy'
+                 AND status IN ('filled', 'accepted')
+                 AND (created_at AT TIME ZONE 'America/New_York')::date
+                     = (now() AT TIME ZONE 'America/New_York')::date
+               LIMIT 1""",
+            (agent_id, symbol),
+        )
+        return cur.fetchone() is not None
+
+
 def get_pool_balance():
     with get_conn() as conn:
         cur = conn.cursor()
